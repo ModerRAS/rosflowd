@@ -1,0 +1,26 @@
+[Unit]
+Description=rosflowd - passive Traffic Flow connection-efficiency route controller
+Documentation=file:/opt/rosflowd/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rosflowd
+Group=rosflowd
+EnvironmentFile=/etc/rosflowd/rosflowd.env
+ExecStart=/usr/local/bin/rosflowd -config /etc/rosflowd/config.json
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+# Build outputs
+/dist/
+/release/
+*.exe
+*.test
+*.out
+
+# Local secrets and runtime state
+*.env
+!deploy/rosflowd.env.example
+*.log
+
+# OS/editor noise
+.DS_Store
+Thumbs.db

@@ -1,0 +1,64 @@
+{
+  "listen": "0.0.0.0:2055",
+  "dry_run": true,
+  "log_level": "info",
+  "status_listen": "127.0.0.1:9090",
+  "router": {
+    "url": "https://192.168.88.1",
+    "username": "rosflowd",
+    "password_env": "ROSFLOW_ROUTER_PASSWORD",
+    "insecure_tls": true,
+    "request_timeout": "10s"
+  },
+  "telemetry": {
+    "window": "180s",
+    "warmup": "60s",
+    "stale_after": "45s",
+    "candidate_cidrs": [
+      "0.0.0.0/0"
+    ],
+    "exclude_cidrs": [
+      "0.0.0.0/8",
+      "10.0.0.0/8",
+      "100.64.0.0/10",
+      "127.0.0.0/8",
+      "169.254.0.0/16",
+      "172.16.0.0/12",
+      "192.168.0.0/16",
+      "224.0.0.0/4",
+      "240.0.0.0/4"
+    ],
+    "min_window_bytes": 262144,
+    "min_connection_seconds": 2,
+    "expected_flow_active_timeout": "15s",
+    "expected_flow_inactive_timeout": "10s"
+  },
+  "control": {
+    "interval": "30s",
+    "target_connections": 2200,
+    "hard_limit_ests": 2700,
+    "emergency_shed": true,
+    "fast_gateway": "pppoe-outF",
+    "route_comment": "rosflowd:elephant:v1",
+    "max_routes": 50000,
+    "idle_retention": "24h",
+    "min_dwell": "5m",
+    "keep_factor": 0.8,
+    "promote_ticks": 2,
+    "evict_ticks": 3,
+    "max_adds_per_cycle": 8,
+    "max_removes_per_cycle": 4,
+    "max_route_ops_per_sec": 5,
+    "base_cutoff_bytes_per_conn_sec": 1048576
+  },
+  "pid": {
+    "kp": 0.6,
+    "ki": 0.002,
+    "kd": 0.2,
+    "cutoff_scale": 2,
+    "deadband": 0.05,
+    "output_limit": 2,
+    "integral_limit": 1,
+    "max_output_step": 0.2
+  }
+}
