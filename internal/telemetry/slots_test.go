@@ -12,13 +12,13 @@ func slotTelemetry(t *testing.T, t0 time.Time) *Telemetry {
 	t.Helper()
 	tel := testTelemetry(t, t0)
 	tel.cfg.FastInterfaceID = 16
-	tel.cfg.SlotUDPHold = time.Minute
-	tel.cfg.SlotTCPEstablishedHold = 24 * time.Hour
-	tel.cfg.SlotTCPClosingHold = time.Minute
-	tel.cfg.SlotTCPHandshakeHold = 15 * time.Second
+	tel.cfg.SlotUDPHold = 30 * time.Second
+	tel.cfg.SlotTCPEstablishedHold = 15 * time.Minute
+	tel.cfg.SlotTCPClosingHold = 30 * time.Second
+	tel.cfg.SlotTCPHandshakeHold = 10 * time.Second
 	tel.cfg.SlotICMPHold = 30 * time.Second
 	tel.cfg.SlotOtherHold = 5 * time.Minute
-	tel.cfg.SlotSafetyFactor = 1.25
+	tel.cfg.SlotSafetyFactor = 1.5
 	return tel
 }
 
@@ -49,7 +49,7 @@ func TestSlotEstablishedBidirectionalThenClosed(t *testing.T) {
 	}
 	// Even without packets, an established connection occupies a conntrack
 	// slot far past the IPFIX active timeout.
-	s = tel.Snapshot(t0.Add(2 * time.Hour)).Slots
+	s = tel.Snapshot(t0.Add(10 * time.Minute)).Slots
 	if s.RawTotal != 1 || s.TCPEstablished != 1 {
 		t.Fatalf("established slot vanished while idle: %+v", s)
 	}
@@ -57,11 +57,11 @@ func TestSlotEstablishedBidirectionalThenClosed(t *testing.T) {
 	finEnd := t0.Add(3 * time.Hour)
 	fin := srec(remote, "10.179.162.46", 443, 55000, 6, 16, 10, 0x11, t0, finEnd)
 	tel.ObserveMessage("e", dataMsg(4, fin), finEnd)
-	s = tel.Snapshot(finEnd.Add(59 * time.Second)).Slots
+	s = tel.Snapshot(finEnd.Add(29 * time.Second)).Slots
 	if s.RawTotal != 1 || s.TCPClosing != 1 || s.TCPEstablished != 0 {
 		t.Fatalf("FIN not observed: %+v", s)
 	}
-	if s = tel.Snapshot(finEnd.Add(time.Minute)).Slots; s.RawTotal != 0 {
+	if s = tel.Snapshot(finEnd.Add(30 * time.Second)).Slots; s.RawTotal != 0 {
 		t.Fatalf("closing slot not released: %+v", s)
 	}
 }
@@ -73,18 +73,18 @@ func TestSlotUDPAndOtherHoldTimes(t *testing.T) {
 	out := srec("10.137.35.39", "8.8.8.8", 55001, 53, 17, 10, 16, 0, t0, t0)
 	tel.ObserveMessage("e", dataMsg(1, in), t0)
 	tel.ObserveMessage("e", dataMsg(2, out), t0)
-	if s := tel.Snapshot(t0.Add(59 * time.Second)).Slots; s.RawTotal != 1 || s.UDP != 1 {
+	if s := tel.Snapshot(t0.Add(29 * time.Second)).Slots; s.RawTotal != 1 || s.UDP != 1 {
 		t.Fatalf("idle UDP slot released too early: %+v", s)
 	}
-	if s := tel.Snapshot(t0.Add(60 * time.Second)).Slots; s.RawTotal != 0 {
+	if s := tel.Snapshot(t0.Add(30 * time.Second)).Slots; s.RawTotal != 0 {
 		t.Fatalf("UDP hold exceeded: %+v", s)
 	}
 	syn := srec("10.137.35.39", "203.0.113.9", 55002, 80, 6, 10, 16, 0x02, t0, t0)
 	tel.ObserveMessage("e", dataMsg(3, syn), t0)
-	if s := tel.Snapshot(t0.Add(14 * time.Second)).Slots; s.RawTotal != 1 || s.TCPHandshakeOnly != 1 {
+	if s := tel.Snapshot(t0.Add(9 * time.Second)).Slots; s.RawTotal != 1 || s.TCPHandshakeOnly != 1 {
 		t.Fatalf("SYN-only handshake should be held briefly: %+v", s)
 	}
-	if s := tel.Snapshot(t0.Add(15 * time.Second)).Slots; s.RawTotal != 0 {
+	if s := tel.Snapshot(t0.Add(10 * time.Second)).Slots; s.RawTotal != 0 {
 		t.Fatalf("SYN-only handshake hold exceeded: %+v", s)
 	}
 }
@@ -98,7 +98,7 @@ func TestSlotGuardIncludesBaselineAndSafetyFactor(t *testing.T) {
 	tel.ObserveMessage("e", dataMsg(2, srec("8.8.4.4", "10.179.162.46", 443, 55011, 6, 16, 10, 0x10, t0, t0)), t0)
 	tel.ObserveMessage("e", dataMsg(3, srec("9.9.9.9", "10.179.162.46", 53, 55012, 17, 16, 10, 0, t0, t0)), t0)
 	s := tel.Snapshot(t0).Slots
-	if s.RawTotal != 3 || s.Guarded != 4 { // ceil(3 * 1.25)
+	if s.RawTotal != 3 || s.Guarded != 5 { // ceil(3 * 1.5)
 		t.Fatalf("guarded estimate wrong: %+v", s)
 	}
 	// Non-F records never contribute to F occupancy.
