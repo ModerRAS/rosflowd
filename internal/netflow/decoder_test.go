@@ -336,3 +336,49 @@ func TestFlowEndReasonV9ReducedLengths(t *testing.T) {
 		t.Fatalf("unexpected: %+v", recs[0])
 	}
 }
+
+func TestIPFIXRouterOSSysUptimeTimestamps(t *testing.T) {
+	d := NewDecoder()
+	const exporter = "10.137.32.1:2055"
+	fields := []tf{
+		{60, 1, false}, {22, 4, false}, {21, 4, false}, {160, 8, false},
+		{2, 8, false}, {1, 8, false}, {7, 2, false}, {11, 2, false}, {4, 1, false},
+		{8, 4, false}, {12, 4, false}, {999, 4, true}, {224, 8, false},
+	}
+	if _, err := d.Decode(ipfixMessage(0, 1, 258, fields, nil, true), exporter); err != nil {
+		t.Fatal(err)
+	}
+	const exportSec = uint32(1700000000)
+	const refMs = uint64(exportSec) * 1000
+	rawStart := uint32(3000000000)
+	rawEnd := rawStart + 100
+	// Place system init far enough back that the 32-bit uptime has wrapped once.
+	sysInit := refMs - (uint64(1)<<32 + uint64(rawStart) + 5000)
+	rec := []byte{0}
+	rec = append(rec, u32(rawStart)...) // field 22 = flowStartSysUpTime
+	rec = append(rec, u32(rawEnd)...)   // field 21 = flowEndSysUpTime
+	rec = append(rec, u64(sysInit)...)
+	rec = append(rec, u64(42)...)
+	rec = append(rec, u64(233719)...)
+	rec = append(rec, u16(443)...)
+	rec = append(rec, u16(51828)...)
+	rec = append(rec, 6)
+	rec = append(rec, ip4Must("203.0.113.9")...)
+	rec = append(rec, ip4Must("192.168.88.50")...)
+	rec = append(rec, u32(0xdeadbeef)...) // enterprise field skipped
+	rec = append(rec, u64(0)...)          // remaining RouterOS padding/counter field
+	recs, err := d.Decode(ipfixMessage(0, 2, 258, nil, [][]byte{rec}, false), exporter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 1 {
+		t.Fatalf("got %d records", len(recs))
+	}
+	r := recs[0]
+	if !r.HasStart || !r.HasEnd || r.StartMillis != refMs-5000 || r.EndMillis != refMs-4900 {
+		t.Fatalf("bad RouterOS uptime conversion: start=%d end=%d has=%t/%t want %d/%d", r.StartMillis, r.EndMillis, r.HasStart, r.HasEnd, refMs-5000, refMs-4900)
+	}
+	if r.SrcAddress.String() != "203.0.113.9" || r.Octets != 233719 || r.Packets != 42 || r.SrcPort != 443 || r.DstPort != 51828 {
+		t.Fatalf("bad fields: %+v", r)
+	}
+}

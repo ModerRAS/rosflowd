@@ -57,7 +57,12 @@ func NewClient(opts Options) (*Client, error) {
 func (c *Client) Do(ctx context.Context, method, path string, query url.Values, in, out any) error {
 	u := *c.base
 	u.Path = "/rest" + path
-	u.RawPath = ""
+	// RouterOS resource identifiers contain a literal '*' (for example
+	// *800000E0). Go's default path escaping turns that into %2A, which RouterOS
+	// rejects with "missing or invalid resource identifier" on DELETE. Keep the
+	// already-composed request path in RawPath so the asterisk is sent literally;
+	// query values and JSON request bodies still use their normal encoders.
+	u.RawPath = u.Path
 	u.RawQuery = ""
 	if len(query) > 0 {
 		u.RawQuery = query.Encode()

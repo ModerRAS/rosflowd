@@ -164,6 +164,32 @@ func TestSequenceGapFreezesUntilFullCleanWindow(t *testing.T) {
 	}
 }
 
+func TestSequenceReorderingDoesNotFreezeTelemetry(t *testing.T) {
+	t0 := time.Unix(1700000000, 0)
+	tel := testTelemetry(t, t0)
+	d := "203.0.113.45"
+	m10 := dataMsg(10, flow(d, "192.168.1.50", 443, 54000, 6, t0.Add(-2*time.Second), t0, 100))
+	m11 := dataMsg(11, flow(d, "192.168.1.50", 443, 54001, 6, t0.Add(-2*time.Second), t0, 200))
+	m12 := dataMsg(12, flow(d, "192.168.1.50", 443, 54002, 6, t0.Add(-2*time.Second), t0, 300))
+	tel.ObserveMessage("e", m10, t0)
+	// RouterOS may reorder UDP export packets: 12 arrives before 11.
+	tel.ObserveMessage("e", m12, t0.Add(100*time.Millisecond))
+	tel.ObserveMessage("e", m11, t0.Add(200*time.Millisecond))
+	snap := tel.Snapshot(t0.Add(300 * time.Millisecond))
+	if !snap.Healthy || snap.Diagnostics.SequenceGaps != 0 || snap.Diagnostics.DuplicateMessages != 0 {
+		t.Fatalf("reordering must not look like a gap: healthy=%t diag=%+v reasons=%v", snap.Healthy, snap.Diagnostics, snap.Reasons)
+	}
+	if st := snap.Stats[netip.MustParseAddr(d)]; st.WindowBytes != 600 {
+		t.Fatalf("reordered records bytes=%d want 600", st.WindowBytes)
+	}
+	// An exact retransmission after it was accepted is still deduplicated.
+	tel.ObserveMessage("e", m11, t0.Add(300*time.Millisecond))
+	snap = tel.Snapshot(t0.Add(400 * time.Millisecond))
+	if snap.Diagnostics.DuplicateMessages != 1 || snap.Stats[netip.MustParseAddr(d)].WindowBytes != 600 {
+		t.Fatalf("duplicate after reorder not handled: %+v", snap.Diagnostics)
+	}
+}
+
 func TestDuplicateMessageAndMissingTimestamps(t *testing.T) {
 	t0 := time.Unix(1700000000, 0)
 	tel := testTelemetry(t, t0)

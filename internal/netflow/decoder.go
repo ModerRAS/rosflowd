@@ -32,6 +32,13 @@ type Record struct {
 	EndMillis        uint64 // flowEndMilliseconds (or flowEndSeconds*1000)
 	HasStart         bool
 	HasEnd           bool
+	// RouterOS IPFIX exports flowStartSysUpTime/flowEndSysUpTime plus
+	// systemInitTimeMilliseconds instead of absolute millisecond timestamps.
+	SysInitMillis     uint64
+	StartUptimeMillis uint32
+	EndUptimeMillis   uint32
+	HasStartUptime    bool
+	HasEndUptime      bool
 }
 
 // Message is one decoded UDP datagram plus the header fields needed by the
@@ -160,6 +167,7 @@ func (d *Decoder) decodeIPFIX(pkt []byte, exporter string) (Message, error) {
 			for i := range recs {
 				recs[i].DomainID = domain
 			}
+			applySysUptimeTimestamps(recs, msg.ExportTime)
 			msg.DataRecords += total
 			msg.Records = append(msg.Records, recs...)
 			if err != nil {
@@ -426,6 +434,20 @@ func extractRecord(data []byte, fields []Field, ipfix bool) (Record, int, bool, 
 				rec.FlowEndReason = v[0]
 				rec.HasFlowEndReason = true
 			}
+		case 21: // flowEndSysUpTime (milliseconds since system init)
+			if length == 4 {
+				rec.EndUptimeMillis = binary.BigEndian.Uint32(v)
+				rec.HasEndUptime = true
+			}
+		case 22: // flowStartSysUpTime (milliseconds since system init)
+			if length == 4 {
+				rec.StartUptimeMillis = binary.BigEndian.Uint32(v)
+				rec.HasStartUptime = true
+			}
+		case 160: // systemInitTimeMilliseconds
+			if length == 8 {
+				rec.SysInitMillis = binary.BigEndian.Uint64(v)
+			}
 		case 150: // flowStartSeconds
 			if length == 4 {
 				rec.StartMillis = uint64(binary.BigEndian.Uint32(v)) * 1000
@@ -454,6 +476,48 @@ func extractRecord(data []byte, fields []Field, ipfix bool) (Record, int, bool, 
 	rec.SrcAddress = src
 	rec.DstAddress = dst
 	return rec, off, true, nil
+}
+
+// applySysUptimeTimestamps converts RouterOS' uptime-based flow timestamps
+// (fields 21/22 + 160) into absolute Unix milliseconds. The uptime counters
+// are 32-bit milliseconds and wrap every 2^32 ms, so the wrap count is chosen
+// from the message ExportTime. Direct flowStart/End fields take precedence.
+func applySysUptimeTimestamps(recs []Record, exportTime uint32) {
+	for i := range recs {
+		r := &recs[i]
+		if r.SysInitMillis == 0 {
+			continue
+		}
+		if !r.HasStart && r.HasStartUptime {
+			if ms := uptimeToUnixMillis(r.SysInitMillis, r.StartUptimeMillis, exportTime); ms != 0 {
+				r.StartMillis = ms
+				r.HasStart = true
+			}
+		}
+		if !r.HasEnd && r.HasEndUptime {
+			if ms := uptimeToUnixMillis(r.SysInitMillis, r.EndUptimeMillis, exportTime); ms != 0 {
+				r.EndMillis = ms
+				r.HasEnd = true
+			}
+		}
+	}
+}
+
+func uptimeToUnixMillis(sysInitMillis uint64, uptimeMillis uint32, exportTime uint32) uint64 {
+	const period = uint64(1) << 32
+	raw := uint64(uptimeMillis)
+	ref := uint64(exportTime) * 1000
+	if ref <= sysInitMillis {
+		return sysInitMillis + raw
+	}
+	elapsed := ref - sysInitMillis
+	if elapsed < raw {
+		// ExportTime has one-second resolution and may floor just below the
+		// reported uptime; do not wrap in that case.
+		return sysInitMillis + raw
+	}
+	wraps := (elapsed - raw) / period
+	return sysInitMillis + raw + wraps*period
 }
 
 func decodeV5(pkt []byte) (Message, error) {

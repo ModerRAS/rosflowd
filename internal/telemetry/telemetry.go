@@ -44,6 +44,7 @@ type Diagnostics struct {
 	SequenceGaps       uint64 `json:"sequence_gaps"`
 	DuplicateMessages  uint64 `json:"duplicate_messages"`
 	DecodeErrors       uint64 `json:"decode_errors"`
+	LastSequenceGap    string `json:"last_sequence_gap,omitempty"`
 }
 
 type Snapshot struct {
@@ -84,8 +85,11 @@ type seqKey struct {
 }
 
 type seqState struct {
-	lastSeq   uint32
-	lastCount int
+	nextSeq      uint32
+	pending      map[uint32]int
+	pendingSince map[uint32]time.Time
+	recent       map[uint32]int
+	recentOrder  []uint32
 }
 
 type Telemetry struct {
@@ -93,7 +97,7 @@ type Telemetry struct {
 	cfg             Config
 	buckets         map[int64]*bucket
 	flows           map[flowKey]*flowState
-	seqs            map[seqKey]seqState
+	seqs            map[seqKey]*seqState
 	lastRecordAt    time.Time
 	incompleteUntil time.Time
 	startedAt       time.Time
@@ -124,7 +128,7 @@ func New(cfg Config, started time.Time) (*Telemetry, error) {
 	}
 	return &Telemetry{
 		cfg: cfg, buckets: make(map[int64]*bucket), flows: make(map[flowKey]*flowState),
-		seqs: make(map[seqKey]seqState), startedAt: started,
+		seqs: make(map[seqKey]*seqState), startedAt: started,
 	}, nil
 }
 
@@ -178,18 +182,17 @@ func (t *Telemetry) ObserveMessage(exporter string, msg netflow.Message, now tim
 
 	if msg.Version == netflow.VersionIPFIX && msg.DataRecords > 0 {
 		key := seqKey{exporter: exporter, domain: msg.DomainID}
-		if st, ok := t.seqs[key]; ok {
-			if msg.Sequence == st.lastSeq && msg.DataRecords == st.lastCount {
-				t.diag.DuplicateMessages++
-				return
+		st, ok := t.seqs[key]
+		if !ok {
+			st = &seqState{
+				nextSeq: msg.Sequence, pending: make(map[uint32]int),
+				pendingSince: make(map[uint32]time.Time), recent: make(map[uint32]int),
 			}
-			expected := st.lastSeq + uint32(st.lastCount)
-			if msg.Sequence != expected {
-				t.diag.SequenceGaps++
-				t.markIncompleteLocked(now)
-			}
+			t.seqs[key] = st
 		}
-		t.seqs[key] = seqState{lastSeq: msg.Sequence, lastCount: msg.DataRecords}
+		if t.trackSequenceLocked(st, msg, now) {
+			return
+		}
 	}
 	if msg.DataRecords > 0 {
 		t.lastRecordAt = now
@@ -198,6 +201,128 @@ func (t *Telemetry) ObserveMessage(exporter string, msg netflow.Message, now tim
 	t.diag.IPv4Records += uint64(len(msg.Records))
 	for _, rec := range msg.Records {
 		t.observeRecordLocked(exporter, rec, now)
+	}
+}
+
+const (
+	// RouterOS can reorder UDP export packets. Hold a hole briefly before
+	// declaring a real sequence gap.
+	sequenceReorderHold  = time.Second
+	sequenceReorderLimit = 1 << 20
+	sequencePendingMax   = 256
+	sequenceRecentMax    = 512
+)
+
+func (st *seqState) rememberRecent(seq uint32, count int) {
+	if _, exists := st.recent[seq]; exists {
+		return
+	}
+	st.recent[seq] = count
+	st.recentOrder = append(st.recentOrder, seq)
+	for len(st.recentOrder) > sequenceRecentMax {
+		oldest := st.recentOrder[0]
+		st.recentOrder = st.recentOrder[1:]
+		delete(st.recent, oldest)
+	}
+}
+
+// acceptSequenceLocked consumes a contiguous message and drains any queued
+// out-of-order messages that become contiguous behind it. Queued messages were
+// already counted when received; this only advances sequence accounting.
+func (t *Telemetry) acceptSequenceLocked(st *seqState, seq uint32, count int) {
+	st.nextSeq = seq + uint32(count)
+	st.rememberRecent(seq, count)
+	for {
+		next := st.nextSeq
+		c, ok := st.pending[next]
+		if !ok {
+			return
+		}
+		delete(st.pending, next)
+		delete(st.pendingSince, next)
+		st.nextSeq = next + uint32(c)
+		st.rememberRecent(next, c)
+	}
+}
+
+// trackSequenceLocked returns true when msg is an exact retransmission that
+// must not be counted again. Out-of-order packets within the reorder window
+// are accepted for record accounting immediately and queued for sequence
+// accounting, so UDP reordering alone never marks telemetry incomplete.
+func (t *Telemetry) trackSequenceLocked(st *seqState, msg netflow.Message, now time.Time) bool {
+	seq, count := msg.Sequence, msg.DataRecords
+	rel := int32(seq - st.nextSeq)
+	switch {
+	case rel == 0:
+		t.acceptSequenceLocked(st, seq, count)
+	case rel > 0 && rel <= sequenceReorderLimit:
+		if _, exists := st.pending[seq]; exists {
+			t.diag.DuplicateMessages++
+			return true
+		}
+		st.pending[seq] = count
+		st.pendingSince[seq] = now
+	case rel < 0:
+		if c, ok := st.recent[seq]; ok && c == count {
+			t.diag.DuplicateMessages++
+			return true
+		}
+		if rel < -sequenceReorderLimit {
+			// Exporter restart/reset: re-baseline and flag the discontinuity.
+			t.recordSequenceGapLocked(st, msg, rel, now)
+			st.pending = make(map[uint32]int)
+			st.pendingSince = make(map[uint32]time.Time)
+			st.recent = make(map[uint32]int)
+			st.recentOrder = nil
+			st.nextSeq = seq
+			t.acceptSequenceLocked(st, seq, count)
+		}
+		// Otherwise this is a late packet arriving after its hole was
+		// already declared: count its flow records, leave sequence state.
+	default:
+		// Very large forward jump: dispose queued holes as a gap and rebaseline.
+		t.recordSequenceGapLocked(st, msg, rel, now)
+		st.pending = make(map[uint32]int)
+		st.pendingSince = make(map[uint32]time.Time)
+		st.nextSeq = seq
+		t.acceptSequenceLocked(st, seq, count)
+	}
+	t.expirePendingSequencesLocked(st, now, len(st.pending) > sequencePendingMax)
+	return false
+}
+
+func (t *Telemetry) recordSequenceGapLocked(st *seqState, msg netflow.Message, rel int32, now time.Time) {
+	t.diag.SequenceGaps++
+	t.diag.LastSequenceGap = fmt.Sprintf("got=%d next_expected=%d relative_records=%d current_records=%d", msg.Sequence, st.nextSeq, rel, msg.DataRecords)
+	t.markIncompleteLocked(now)
+}
+
+func (t *Telemetry) expirePendingSequencesLocked(st *seqState, now time.Time, force bool) {
+	for len(st.pending) > 0 {
+		var minSeq uint32
+		minDist := ^uint32(0)
+		var oldest time.Time
+		for seq := range st.pending {
+			if d := uint32(seq - st.nextSeq); d < minDist {
+				minDist = d
+				minSeq = seq
+			}
+			if since := st.pendingSince[seq]; oldest.IsZero() || since.Before(oldest) {
+				oldest = since
+			}
+		}
+		if !force && now.Sub(oldest) < sequenceReorderHold {
+			return
+		}
+		t.diag.SequenceGaps++
+		t.diag.LastSequenceGap = fmt.Sprintf("missing_records=%d next_expected=%d next_received=%d window_held=%s forced=%t", minDist, st.nextSeq, minSeq, now.Sub(oldest).Round(time.Millisecond), force)
+		t.markIncompleteLocked(now)
+		count := st.pending[minSeq]
+		delete(st.pending, minSeq)
+		delete(st.pendingSince, minSeq)
+		st.nextSeq = minSeq
+		t.acceptSequenceLocked(st, minSeq, count)
+		force = len(st.pending) > sequencePendingMax
 	}
 }
 
@@ -312,6 +437,9 @@ func (t *Telemetry) Snapshot(now time.Time) Snapshot {
 	now = wall(now)
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	for _, st := range t.seqs {
+		t.expirePendingSequencesLocked(st, now, false)
+	}
 
 	windowStart := now.Add(-t.cfg.Window)
 	type sum struct {
