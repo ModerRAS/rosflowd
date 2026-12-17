@@ -510,11 +510,22 @@ func TestStatusAndHealthEndpoints(t *testing.T) {
 	if len(st.Routes.PendingAdd) != 1 || st.PID.Target != 100 || st.Telemetry.Diagnostics.RejectedTimestamps != 0 {
 		t.Fatalf("unexpected status values: %+v", st)
 	}
-	if _, ok := statusIP(st, "203.0.113.30"); !ok {
-		t.Fatalf("/status missing IP: %+v", st.IPs)
+	var compact map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &compact); err != nil {
+		t.Fatalf("compact status JSON: %v", err)
 	}
-	if !strings.Contains(rec.Body.String(), "203.0.113.30") || !strings.Contains(rec.Body.String(), "cutoff_bytes_per_conn_sec") {
-		t.Fatalf("/status JSON fields missing: %s", rec.Body.String()[:300])
+	if _, hasIPs := compact["ips"]; hasIPs || len(st.IPs) != 0 || !strings.Contains(rec.Body.String(), "cutoff_bytes_per_conn_sec") {
+		t.Fatalf("/status must omit the ip list by default: ips=%d body=%s", len(st.IPs), rec.Body.String())
+	}
+	// Legacy/full snapshot remains explicitly available for diagnostics.
+	full := httptest.NewRecorder()
+	h.d.handleStatus(full, httptest.NewRequest(http.MethodGet, "/status?full=1", nil))
+	var fullStatus Status
+	if err := json.Unmarshal(full.Body.Bytes(), &fullStatus); err != nil {
+		t.Fatalf("/status?full=1 JSON: %v", err)
+	}
+	if _, ok := statusIP(fullStatus, "203.0.113.30"); !ok || !strings.Contains(full.Body.String(), "203.0.113.30") {
+		t.Fatalf("/status?full=1 missing IP: %+v", fullStatus.IPs)
 	}
 
 	rec = httptest.NewRecorder()
@@ -599,6 +610,9 @@ func TestSSEStreamsInitialAndUpdatedStatus(t *testing.T) {
 	if event != "status" || !st.Time.Equal(t0) || st.PID.Target != 100 {
 		t.Fatalf("initial SSE event=%q time=%v target=%v", event, st.Time, st.PID.Target)
 	}
+	if len(st.IPs) != 0 {
+		t.Fatalf("SSE must carry only the compact summary, got %d IP rows", len(st.IPs))
+	}
 
 	t1 := t0.Add(30 * time.Second)
 	h.feedDownload(t1, "203.0.113.30", 5*time.Second, 2000)
@@ -606,5 +620,64 @@ func TestSSEStreamsInitialAndUpdatedStatus(t *testing.T) {
 	event, st = readEvent()
 	if event != "status" || !st.Time.Equal(t1) {
 		t.Fatalf("updated SSE event=%q time=%v want %v", event, st.Time, t1)
+	}
+	if len(st.IPs) != 0 {
+		t.Fatalf("updated SSE event must stay compact, got %d IP rows", len(st.IPs))
+	}
+}
+
+func TestIPsEndpointPaginationFilterAndSort(t *testing.T) {
+	fake := newFakeRM()
+	h := newHarness(t, fake, nil)
+	now := h.now
+	rows := []IPStatus{
+		{IP: "203.0.113.10", WindowBytes: 500, Efficiency: 50, Eligible: true, ActiveConnections: 1},
+		{IP: "203.0.113.11", WindowBytes: 300, Efficiency: 100, Eligible: true, ActiveConnections: 2},
+		{IP: "198.51.100.12", WindowBytes: 900, Efficiency: 10, Managed: true},
+		{IP: "203.0.113.13", WindowBytes: 700, Efficiency: 200, Eligible: true, EvictPending: true, Managed: true, ActiveConnections: 3, LastActiveAt: now},
+	}
+	h.d.mu.Lock()
+	h.d.status.IPs = rows
+	h.d.mu.Unlock()
+	request := func(path, method string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.d.handleIPs(rec, httptest.NewRequest(method, path, nil))
+		return rec
+	}
+	rec := request("/ips?page=1&page_size=2&sort=window_bytes&order=desc&filter=eligible&search=203.0.113", http.MethodGet)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /ips code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var page IPPage
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("/ips JSON: %v body=%s", err, rec.Body.String())
+	}
+	if page.TotalIPs != 4 || page.Total != 3 || page.TotalPages != 2 || page.Page != 1 || len(page.Items) != 2 {
+		t.Fatalf("page metadata wrong: %+v", page)
+	}
+	if page.Items[0].IP != "203.0.113.13" || page.Items[1].IP != "203.0.113.10" {
+		t.Fatalf("eligible rows not sorted/filtered correctly: %+v", page.Items)
+	}
+	if page.Sort != "window_bytes" || page.Order != "desc" || page.Filter != "eligible" {
+		t.Fatalf("echoed query wrong: %+v", page)
+	}
+	page = IPPage{}
+	rec = request("/ips?page=2&page_size=2&sort=window_bytes&order=desc&filter=eligible&search=203.0.113", http.MethodGet)
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil || len(page.Items) != 1 || page.Items[0].IP != "203.0.113.11" {
+		t.Fatalf("second page wrong: %+v err=%v", page, err)
+	}
+	page = IPPage{}
+	rec = request("/ips?filter=pending&page=999&page_size=9999&sort=not-a-field&order=sideways", http.MethodGet)
+	if err := json.Unmarshal(rec.Body.Bytes(), &page); err != nil {
+		t.Fatalf("filter JSON: %v", err)
+	}
+	if page.Total != 1 || page.Page != 1 || page.PageSize != 200 || len(page.Items) != 1 || page.Items[0].IP != "203.0.113.13" {
+		t.Fatalf("pending filter/clamped query wrong: %+v", page)
+	}
+	if page.Sort != "efficiency_bytes_per_conn_sec" || page.Order != "desc" {
+		t.Fatalf("unsafe sort/order not normalized: %+v", page)
+	}
+	if rec := request("/ips", http.MethodPost); rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /ips code=%d", rec.Code)
 	}
 }

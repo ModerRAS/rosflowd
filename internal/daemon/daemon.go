@@ -125,7 +125,7 @@ type Status struct {
 	Telemetry TelemetryStatus `json:"telemetry"`
 	PID       PIDStatus       `json:"pid"`
 	Routes    RoutesStatus    `json:"routes"`
-	IPs       []IPStatus      `json:"ips"`
+	IPs       []IPStatus      `json:"ips,omitempty"`
 }
 
 // RuntimeStatus exposes non-secret configuration for dashboards and
@@ -301,14 +301,21 @@ func (d *Daemon) storeStatus(s Status) {
 	d.broadcastStatus()
 }
 
-func (d *Daemon) statusSnapshot() Status {
+// statusSnapshot returns the compact summary by default. The full per-IP list
+// is opt-in because tens of thousands of rows are tens of megabytes and must
+// never be broadcast to every SSE client on each control tick.
+func (d *Daemon) statusSnapshot(includeIPs bool) Status {
 	d.mu.RLock()
 	s := d.status
 	s.Routes.Anomalies = append([]string(nil), s.Routes.Anomalies...)
 	s.Routes.PendingAdd = append([]string(nil), s.Routes.PendingAdd...)
 	s.Routes.PendingRemove = append([]string(nil), s.Routes.PendingRemove...)
 	s.Routes.Defaults = append([]DefaultRoute(nil), s.Routes.Defaults...)
-	s.IPs = append([]IPStatus(nil), s.IPs...)
+	if includeIPs {
+		s.IPs = append([]IPStatus(nil), s.IPs...)
+	} else {
+		s.IPs = nil
+	}
 	d.mu.RUnlock()
 	return s
 }
@@ -323,7 +330,7 @@ func (d *Daemon) broadcastStatus() {
 	if subscribers == 0 {
 		return
 	}
-	data, err := json.Marshal(d.statusSnapshot())
+	data, err := json.Marshal(d.statusSnapshot(false))
 	if err != nil {
 		return
 	}
@@ -629,6 +636,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			mux.HandleFunc("/status", d.handleStatus)
 			mux.HandleFunc("/healthz", d.handleHealthz)
 			mux.HandleFunc("/events", d.handleEvents)
+			mux.HandleFunc("/ips", d.handleIPs)
 			mux.Handle("/", webui.Handler())
 			httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 			go func() {
@@ -680,7 +688,7 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	s := d.statusSnapshot()
+	s := d.statusSnapshot(r.URL.Query().Get("full") == "1" || r.URL.Query().Get("ips") == "1")
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -731,7 +739,7 @@ func (d *Daemon) handleEvents(w http.ResponseWriter, r *http.Request) {
 		d.sseMu.Unlock()
 	}()
 
-	if data, err := json.Marshal(d.statusSnapshot()); err == nil {
+	if data, err := json.Marshal(d.statusSnapshot(false)); err == nil {
 		if err := writeStatusEvent(w, data); err != nil {
 			return
 		}
