@@ -19,7 +19,7 @@ import (
 	"rosflowd/internal/telemetry"
 )
 
-var version = "0.2.0"
+var version = "0.2.2"
 
 func main() { os.Exit(run()) }
 
@@ -60,9 +60,12 @@ func run() int {
 			cfg.Control.TargetConnections, cfg.Control.HardLimitEsts, cfg.Control.MaxRoutes, cfg.DryRun)
 		return 0
 	}
-	password := os.Getenv(cfg.Router.PasswordEnv)
+	password := cfg.Router.Password
+	if password == "" && cfg.Router.PasswordEnv != "" {
+		password = os.Getenv(cfg.Router.PasswordEnv)
+	}
 	if password == "" {
-		fmt.Fprintf(os.Stderr, "rosflowd: password environment variable %s is empty\n", cfg.Router.PasswordEnv)
+		fmt.Fprintf(os.Stderr, "rosflowd: router password is empty (set router.password or environment variable %s)\n", cfg.Router.PasswordEnv)
 		return 2
 	}
 	candidate, err := telemetry.ParsePrefixes(cfg.Telemetry.CandidateCIDRs)

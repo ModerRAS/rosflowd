@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -534,5 +535,71 @@ func TestStatusAndHealthEndpoints(t *testing.T) {
 	h.d.handleHealthz(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("/healthz degraded code=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSSEStreamsInitialAndUpdatedStatus(t *testing.T) {
+	fake := newFakeRM()
+	h := newHarness(t, fake, nil)
+	t0 := h.now
+	h.feedDownload(t0, "203.0.113.30", 5*time.Second, 10000)
+	h.tick(t0)
+
+	srv := httptest.NewServer(http.HandlerFunc(h.d.handleEvents))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("SSE headers status=%d content-type=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	rd := bufio.NewReader(resp.Body)
+	readEvent := func() (string, Status) {
+		t.Helper()
+		event, data := "", ""
+		for {
+			line, err := rd.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read SSE event: %v (event=%q data=%q)", err, event, data)
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				if data == "" {
+					continue
+				}
+				break
+			}
+			if strings.HasPrefix(line, "event: ") {
+				event = strings.TrimPrefix(line, "event: ")
+			}
+			if strings.HasPrefix(line, "data: ") {
+				data += strings.TrimPrefix(line, "data: ")
+			}
+		}
+		var st Status
+		if err := json.Unmarshal([]byte(data), &st); err != nil {
+			t.Fatalf("SSE data JSON: %v", err)
+		}
+		return event, st
+	}
+	event, st := readEvent()
+	if event != "status" || !st.Time.Equal(t0) || st.PID.Target != 100 {
+		t.Fatalf("initial SSE event=%q time=%v target=%v", event, st.Time, st.PID.Target)
+	}
+
+	t1 := t0.Add(30 * time.Second)
+	h.feedDownload(t1, "203.0.113.30", 5*time.Second, 2000)
+	h.tick(t1)
+	event, st = readEvent()
+	if event != "status" || !st.Time.Equal(t1) {
+		t.Fatalf("updated SSE event=%q time=%v want %v", event, st.Time, t1)
 	}
 }

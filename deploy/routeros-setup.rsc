@@ -13,7 +13,7 @@
 #        /ip/firewall/nat add chain=srcnat out-interface=pppoe-outF action=masquerade comment="rosflowd: F masquerade"
 #   3. rosflowd's route manager adds/removes only routes in routing-table=main
 #      with exact comment "rosflowd:elephant:v1" and gateway=fast_gateway,
-#      with distance=control.route_distance (default 1). Keep 1 for managed /32s.
+#      with distance=control.route_distance (default 10, configurable 1..255).
 #      It never touches other routes or the default route.
 #   4. Create a least-privilege REST API user over HTTPS (www-ssl) and put
 #      the password in the Linux service's ROSFLOW_ROUTER_PASSWORD env var.

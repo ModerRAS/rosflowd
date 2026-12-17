@@ -31,6 +31,9 @@ func TestDefaultValidConfig(t *testing.T) {
 	if c.Control.TargetConnections != 2200 || c.Control.HardLimitEsts != 2700 {
 		t.Fatalf("unexpected capacity defaults: target=%v hard=%v", c.Control.TargetConnections, c.Control.HardLimitEsts)
 	}
+	if c.Control.RouteDistance != 10 {
+		t.Fatalf("unexpected managed route distance default: %d", c.Control.RouteDistance)
+	}
 }
 
 func TestLoadRoundTripAndDefaults(t *testing.T) {
@@ -76,7 +79,7 @@ func TestValidationRejectsBadValues(t *testing.T) {
 		{"bad pid", func(c *Config) { c.PID.KP = -1 }, "pid.kp"},
 		{"bad log level", func(c *Config) { c.LogLevel = "loud" }, "log_level"},
 		{"router path", func(c *Config) { c.Router.URL = "https://router/rest" }, "must not contain a path"},
-		{"missing env", func(c *Config) { c.Router.PasswordEnv = "" }, "password_env"},
+		{"missing password", func(c *Config) { c.Router.PasswordEnv = ""; c.Router.Password = "" }, "router.password"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -6,6 +6,7 @@
   "router": {
     "url": "https://192.168.88.1",
     "username": "rosflowd",
+    "password": "",
     "password_env": "ROSFLOW_ROUTER_PASSWORD",
     "insecure_tls": true,
     "request_timeout": "10s"
@@ -40,7 +41,7 @@
     "emergency_shed": true,
     "fast_gateway": "pppoe-outF",
     "route_comment": "rosflowd:elephant:v1",
-    "route_distance": 1,
+    "route_distance": 10,
     "max_routes": 50000,
     "idle_retention": "24h",
     "min_dwell": "5m",

@@ -56,9 +56,11 @@ type Route struct {
 	ID           string  `json:".id"`
 	DstAddress   string  `json:"dst-address"`
 	Gateway      string  `json:"gateway"`
+	Distance     string  `json:"distance"`
 	RoutingTable string  `json:"routing-table"`
 	Dynamic      Boolish `json:"dynamic"`
 	Disabled     Boolish `json:"disabled"`
+	Active       Boolish `json:"active"`
 	Comment      string  `json:"comment"`
 }
 
@@ -98,7 +100,7 @@ func New(opts Options) (*Manager, error) {
 		opts.MaxOpsPerSec = 1
 	}
 	if opts.RouteDistance == 0 {
-		opts.RouteDistance = 1
+		opts.RouteDistance = 10
 	}
 	if opts.RouteDistance < 1 || opts.RouteDistance > 255 {
 		return nil, fmt.Errorf("routes: distance must be between 1 and 255")
@@ -129,7 +131,7 @@ func New(opts Options) (*Manager, error) {
 	}, nil
 }
 
-var routeProps = ".id,dst-address,gateway,routing-table,dynamic,disabled,comment"
+var routeProps = ".id,dst-address,gateway,distance,active,routing-table,dynamic,disabled,comment"
 
 // HostPrefix formats an IPv4 address as an explicit /32 prefix.
 func HostPrefix(ip netip.Addr) string { return ip.String() + "/32" }

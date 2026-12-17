@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>rosflowd · 连接效率分流控制台</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+<a class="skip-link" href="#main">跳到主要内容</a>
+<div class="app-shell">
+  <header class="topbar">
+    <div class="brand">
+      <img class="brand-mark" src="/assets/favicon.svg" alt="" width="38" height="38">
+      <div>
+        <div class="brand-name">rosflowd <span class="version-tag" id="versionLabel">—</span></div>
+        <div class="brand-sub">RouterOS 连接效率 · 象流路由控制器</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="pill pill-muted" id="sseBadge">SSE 连接中…</span>
+      <span class="pill pill-muted" id="connBadge">模式 —</span>
+      <span class="pill pill-muted" id="healthBadge">遥测 —</span>
+      <button class="btn" id="refreshBtn" type="button" title="立即拉取 /status">立即刷新</button>
+      <button class="btn btn-icon" id="themeBtn" type="button" title="切换明暗主题" aria-label="切换明暗主题">◐</button>
+    </div>
+  </header>
+
+  <div class="notice-stack" aria-live="polite">
+    <div class="banner banner-danger" id="offlineBanner" hidden>
+      <strong>连接异常：</strong><span id="offlineText">—</span>
+      <span class="banner-note">页面会继续自动重试。</span>
+    </div>
+    <div class="banner banner-info" id="dryBanner" hidden><span id="dryText">—</span></div>
+  </div>
+
+  <main class="page" id="main">
+    <section class="kpi-grid" aria-label="关键指标">
+      <article class="card kpi kpi-hero">
+        <div class="kpi-head"><span class="kpi-label">快线估算并发 C_F_est</span><span class="tag" id="cfTrend">—</span></div>
+        <div class="kpi-value"><span id="kpiCF">—</span><span class="kpi-unit">条</span></div>
+        <progress class="meter" id="cfProgress" max="2700" value="0"></progress>
+        <div class="kpi-split">
+          <span>目标 <strong id="kpiTarget">—</strong></span>
+          <span>硬保护 <strong id="kpiHard">—</strong></span>
+          <span>距目标 <strong id="kpiHeadroom">—</strong></span>
+        </div>
+        <p class="kpi-note">来自 Traffic Flow 估算，非 conntrack 精确计数；到达硬保护会按 CE 从低到高撤离。</p>
+      </article>
+
+      <article class="card kpi">
+        <div class="kpi-head"><span class="kpi-label">当前准入效率阈值</span><span class="tag" id="cutoffTag">cutoff</span></div>
+        <div class="kpi-value kpi-value-sm"><span id="kpiCutoff">—</span></div>
+        <div class="kpi-line"><span>PID 输出 u</span><strong id="kpiU">—</strong></div>
+        <div class="kpi-line"><span>归一化误差 e</span><strong id="kpiError">—</strong></div>
+        <p class="kpi-note">单位：bytes/s · 连接。CE ≥ cutoff 且连续确认的目标才会上快线。</p>
+      </article>
+
+      <article class="card kpi">
+        <div class="kpi-head"><span class="kpi-label">托管路由</span><span class="tag" id="routeSyncTag">—</span></div>
+        <div class="kpi-value"><span id="kpiManaged">—</span><span class="kpi-unit">/ <span id="kpiMaxRoutes">—</span></span></div>
+        <div class="kpi-split">
+          <span>外部已走 F <strong id="kpiExtra">—</strong></span>
+          <span>待新增 <strong id="kpiPendingAdd">—</strong></span>
+          <span>待撤销 <strong id="kpiPendingRemove">—</strong></span>
+        </div>
+        <p class="kpi-note">只操作 main 表、指定网关、精确专属 comment 的静态 /32 路由。</p>
+      </article>
+
+      <article class="card kpi">
+        <div class="kpi-head"><span class="kpi-label">遥测状态</span><span class="tag" id="telTag">—</span></div>
+        <div class="kpi-value kpi-value-text" id="kpiTelStatus">—</div>
+        <div class="kpi-split">
+          <span>最近记录 <strong id="kpiLastRecord">—</strong></span>
+          <span>活跃流 <strong id="kpiActiveFlows">—</strong></span>
+        </div>
+        <div class="kpi-line"><span>累计数据记录</span><strong id="kpiRecords">—</strong></div>
+        <p class="kpi-note">每 30s 才评估一次；遥测不健康、窗口不完整或序列缺口时冻结控制。</p>
+      </article>
+    </section>
+
+    <section class="two-col">
+      <article class="card chart-card">
+        <div class="card-head">
+          <div><h2>快线估算并发走势</h2><p class="card-sub">横轴为本次打开页面后的采样时间；纵轴为估算活跃连接数。</p></div>
+          <div class="legend" aria-label="图例">
+            <span class="legend-item"><i class="dot dot-fast"></i> C_F_est</span>
+            <span class="legend-item"><i class="dot dot-target"></i> 目标</span>
+            <span class="legend-item"><i class="dot dot-hard"></i> 硬保护</span>
+          </div>
+        </div>
+        <div class="chart-wrap"><canvas id="connChart" role="img" aria-label="快线估算并发走势图"></canvas></div>
+        <div class="chart-foot"><span id="chartRange">—</span><span id="chartNow">—</span></div>
+      </article>
+
+      <article class="card pid-card">
+        <div class="card-head">
+          <div><h2>PID 低速控制器</h2><p class="card-sub">输出 cut-off 阈值，只影响新准入与可撤离目标，不会迁移已建连接。</p></div>
+          <span class="pill" id="pidFresh">—</span>
+        </div>
+        <div class="metric-grid">
+          <div class="metric"><span>目标并发</span><strong id="pidTarget">—</strong></div>
+          <div class="metric"><span>硬保护估算</span><strong id="pidHard">—</strong></div>
+          <div class="metric"><span>C_F_est</span><strong id="pidCF">—</strong></div>
+          <div class="metric"><span>误差 e</span><strong id="pidError">—</strong></div>
+          <div class="metric"><span>积分 I</span><strong id="pidIntegral">—</strong></div>
+          <div class="metric"><span>微分 D</span><strong id="pidDerivative">—</strong></div>
+          <div class="metric"><span>输出 u</span><strong id="pidU">—</strong></div>
+          <div class="metric"><span>cutoff</span><strong id="pidCutoff">—</strong></div>
+        </div>
+        <div class="pid-note" id="pidEmergencyBox">
+          <span class="pill pill-muted" id="pidEmergency">紧急保护 —</span>
+          <span class="muted">e 为正表示快线低于目标，PID 降低阈值放宽准入；e 为负则收紧。</span>
+        </div>
+      </article>
+    </section>
+
+    <section class="card table-card" aria-labelledby="ipsTitle">
+      <div class="card-head table-head">
+        <div>
+          <h2 id="ipsTitle">目标 IP 连接效率排行</h2>
+          <p class="card-sub">CE = 窗口下载字节 ÷ 活跃连接槽秒。默认按效率降序；点击表头可切换排序。</p>
+        </div>
+        <div class="toolbar">
+          <label class="search-box"><span class="sr-only">搜索目标 IP</span><input type="search" id="ipSearch" placeholder="搜索 IP，例如 104.16" autocomplete="off"></label>
+          <label class="inline-field" for="ipFilter">筛选
+            <select id="ipFilter">
+              <option value="all">全部</option>
+              <option value="managed">已托管 / 已装路由</option>
+              <option value="eligible">样本合格候选</option>
+              <option value="active">当前有活跃估算</option>
+              <option value="pending">待淘汰</option>
+              <option value="unmanaged">尚未托管</option>
+            </select>
+          </label>
+          <label class="inline-field" for="pageSize">每页
+            <select id="pageSize"><option value="25">25</option><option value="50" selected>50</option><option value="100">100</option><option value="200">200</option></select>
+          </label>
+          <button class="btn btn-ghost" id="clearFilters" type="button">重置</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="data-table" id="ipTable">
+          <thead><tr>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="ip">目标 IP <span class="sort-ind"></span></button></th>
+            <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="window_bytes">窗口下载量 <span class="sort-ind"></span></button></th>
+            <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="throughput_bps">下载速率 <span class="sort-ind"></span></button></th>
+            <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="efficiency_bytes_per_conn_sec">连接效率 CE <span class="sort-ind"></span></button></th>
+            <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="active_connections">活跃连接估算 <span class="sort-ind"></span></button></th>
+            <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="connection_seconds">连接槽秒 <span class="sort-ind"></span></button></th>
+            <th scope="col"><button type="button" class="sort-btn" data-sort="status">状态 <span class="sort-ind"></span></button></th>
+          </tr></thead>
+          <tbody id="ipTableBody"><tr><td colspan="7" class="empty-cell">等待第一份 /status 数据…</td></tr></tbody>
+        </table>
+      </div>
+      <div class="table-foot">
+        <span id="tableSummary">—</span>
+        <div class="pager">
+          <button class="btn" id="prevPage" type="button">上一页</button>
+          <span id="pageInfo">—</span>
+          <button class="btn" id="nextPage" type="button">下一页</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="two-col">
+      <article class="card">
+        <div class="card-head"><div><h2>路由同步与所有权</h2><p class="card-sub">冲突或未标记路由只告警、不覆盖、不删除。</p></div><span class="pill" id="routeSyncBadge">—</span></div>
+        <div class="counter-grid">
+          <div><span>累计新增</span><strong id="counterAdded">—</strong></div>
+          <div><span>累计移除</span><strong id="counterRemoved">—</strong></div>
+          <div><span>冲突告警</span><strong id="counterConflicts">—</strong></div>
+          <div><span>外部已满足</span><strong id="counterSatisfied">—</strong></div>
+          <div><span>错误</span><strong id="counterErrors">—</strong></div>
+        </div>
+        <div class="subblock"><h3>待增 / 待删</h3><div class="chip-list" id="pendingLists"><span class="muted">无</span></div></div>
+        <div class="subblock"><h3>异常与冲突</h3><div class="alert-list" id="anomaliesList"><span class="muted">无</span></div></div>
+        <div class="subblock"><h3>默认路由审计 <span class="hint">只读，不由 rosflowd 修改</span></h3>
+          <div class="table-scroll"><table class="mini-table"><thead><tr><th>目的</th><th>网关</th><th>distance</th><th>状态</th></tr></thead><tbody id="defaultsBody"><tr><td colspan="4" class="empty-cell">—</td></tr></tbody></table></div>
+        </div>
+        <div class="error-box" id="routeErrorBox" hidden><span>最近同步错误：</span><code id="routeErrorText"></code></div>
+      </article>
+
+      <article class="card">
+        <div class="card-head"><div><h2>遥测诊断与运行配置</h2><p class="card-sub">排查导出、模板、丢包与识别范围。</p></div></div>
+        <div id="telemetryReasons" class="reason-list"></div>
+        <div class="diag-grid">
+          <div><span>数据记录 data_records</span><strong id="diagRecords">—</strong></div>
+          <div><span>IPv4 记录</span><strong id="diagIPv4">—</strong></div>
+          <div><span>候选目标记录</span><strong id="diagCandidate">—</strong></div>
+          <div><span>已接受报告</span><strong id="diagAccepted">—</strong></div>
+          <div><span>重复报告</span><strong id="diagDuplicates">—</strong></div>
+          <div><span>乱序报告</span><strong id="diagOutOfOrder">—</strong></div>
+          <div><span>无效时间戳</span><strong id="diagRejectedTs">—</strong></div>
+          <div><span>序列缺口</span><strong id="diagSeqGaps">—</strong></div>
+          <div><span>重复消息</span><strong id="diagDupMsgs">—</strong></div>
+          <div><span>解码错误</span><strong id="diagDecodeErrors">—</strong></div>
+        </div>
+        <div class="subblock"><h3>运行配置</h3><dl class="kv-list">
+          <div><dt>fast_gateway</dt><dd id="runtimeFastGateway">—</dd></div>
+          <div><dt>route_distance</dt><dd id="runtimeRouteDistance">—</dd></div>
+          <div><dt>route_comment</dt><dd><code id="runtimeRouteComment">—</code></dd></div>
+          <div><dt>max_routes</dt><dd id="runtimeMaxRoutes">—</dd></div>
+          <div><dt>控制周期 / 窗口 / warmup</dt><dd id="runtimeTiming">—</dd></div>
+          <div><dt>UDP 监听</dt><dd><code id="runtimeListen">—</code></dd></div>
+        </dl></div>
+      </article>
+    </section>
+  </main>
+  <footer class="footer">
+    <span>rosflowd <span id="footerVersion">—</span> · 状态快照 <span id="lastUpdated">—</span></span>
+    <span>估算并发是软约束，不构成 3000 连接的硬件级保证。</span>
+  </footer>
+</div>
+<noscript><div class="noscript">本控制台需要启用 JavaScript 才能读取 /status。</div></noscript>
+</body>
+</html>

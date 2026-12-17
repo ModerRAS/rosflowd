@@ -50,7 +50,7 @@ cutoff = base_cutoff_bytes_per_conn_sec * exp(-cutoff_scale * u)
 - `comment` **精确等于** `control.route_comment`（默认 `rosflowd:elephant:v1`）；
 - `gateway` 等于配置的 `control.fast_gateway`。
 
-新增的 /32 路由使用 `control.route_distance`（默认 1，范围 1..255）。distance 只在相同前缀之间比较，托管 /32 应保持 1；不要用大 distance 去压默认路由，/32 的长前缀匹配本来就优先于默认路由。
+新增的 /32 路由使用 `control.route_distance`（默认 **10**，可在配置中改，范围 1..255）。distance 只在相同前缀长度之间比较；`/32` 靠最长前缀匹配优先于默认路由，所以 10 仍会走快线。只有出现同为目的 /32 的其它路由时才比较 distance；已有任何同前缀路由时 rosflowd 会按冲突跳过，不会覆盖。
 
 行为约束：
 
@@ -86,14 +86,16 @@ cutoff = base_cutoff_bytes_per_conn_sec * exp(-cutoff_scale * u)
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin rosflowd
 sudo install -m 0755 rosflowd-linux-amd64 /usr/local/bin/rosflowd
 sudo install -d -m 0755 /etc/rosflowd
-sudo install -m 0644 config.example.json /etc/rosflowd/config.json
-sudo install -m 0600 /dev/null /etc/rosflowd/rosflowd.env
-# 编辑 /etc/rosflowd/rosflowd.env：ROSFLOW_ROUTER_PASSWORD=<RouterOS 密码>
-sudo chown root:root /etc/rosflowd/rosflowd.env
+sudo install -m 0600 config.example.json /etc/rosflowd/config.json
+# 推荐：直接在 /etc/rosflowd/config.json 的 router.password 填 RouterOS 密码
+# （配置文件权限保持 0600）。也可改用环境变量：
+#   sudo install -m 0600 deploy/rosflowd.env.example /etc/rosflowd/rosflowd.env
+#   编辑其中 ROSFLOW_ROUTER_PASSWORD，并保持 config.json 的 router.password 为空、password_env 指向该变量
 sudo install -m 0644 deploy/rosflowd.service /etc/systemd/system/rosflowd.service
 sudo systemctl daemon-reload
 sudo /usr/local/bin/rosflowd -check -config /etc/rosflowd/config.json
-sudo -u rosflowd env ROSFLOW_ROUTER_PASSWORD="$(sudo sed -n 's/^ROSFLOW_ROUTER_PASSWORD=//p' /etc/rosflowd/rosflowd.env)" /usr/local/bin/rosflowd -config /etc/rosflowd/config.json
+sudo systemctl enable --now rosflowd
+sudo journalctl -u rosflowd -f
 ```
 
 示例配置默认 `dry_run: true`：会读路由、接收流、计算 PID 并在 `/status` 的 `pending_add/pending_remove` 展示打算做的操作，但**不写路由器**。先修改：
@@ -103,9 +105,16 @@ sudo -u rosflowd env ROSFLOW_ROUTER_PASSWORD="$(sudo sed -n 's/^ROSFLOW_ROUTER_P
 - `telemetry.candidate_cidrs`（默认 `0.0.0.0/0` 并排除非公网段；只统计源地址为候选目的 IP 的下载方向流）；
 - 其他阈值按流量规模校准。
 
-### 查看 /status
+### Web 控制台（内嵌 SSE 实时推送）
+
+浏览器打开 `http://<服务器>:<status_listen 端口>/`（示例默认 `http://127.0.0.1:9090/`；对外监听请在配置中改 `status_listen` 并用防火墙限制来源）。页面资源全部内嵌在单二进制里，无 CDN、无外部依赖，带同源 CSP。
+
+控制台包含：快线估算并发 C_F_est 对目标/硬保护进度、当前 cutoff 与 PID 明细、托管路由与同步计数、遥测健康与诊断、并发走势图、默认路由审计、目标 IP 效率排行（搜索/筛选/排序/分页）及明暗主题。
+
+页面使用 `EventSource('/events')` 接收 **Server-Sent Events**：连接建立即收到一份当前快照，之后每次状态更新推送 `event: status` + 单行 JSON `data`，服务端每 15s 发 keepalive 注释。断线由浏览器自动重连；不支持 EventSource 时自动降级为 5s 轮询 `/status`。“立即刷新”按钮按需拉取当前 JSON。
 
 ```bash
+curl -N http://127.0.0.1:9090/events     # SSE 流
 curl -s http://127.0.0.1:9090/status | python3 -m json.tool | less
 curl -s -i http://127.0.0.1:9090/healthz
 ```
@@ -117,6 +126,10 @@ curl -s -i http://127.0.0.1:9090/healthz
 - `pid`：`c_f_est`、目标/硬保护值、误差、积分/微分、`u`、`cutoff_bytes_per_conn_sec`、是否紧急；
 - `routes`：标记安装数、有效托管数、`extra_on_f`、异常、待增删、默认路由审计、累计计数与最后错误；
 - `warming_up`：启动 warmup 内不评估控制。
+
+### 日志
+
+默认 `log_level=info` 输出到 stderr（systemd 下用 `journalctl -u rosflowd -f` 查看）。启动会打印版本、router、listen、mode、fast_gateway、route_distance/comment、周期/窗口等；收到首个导出及首批数据、遥测健康/降级/恢复、每个控制周期的 `c_f_est/target/hard/cutoff/u/candidate_ips/eligible_ips/pending_add/pending_remove`、路由新增/移除、冲突、限流失败、紧急撤离都会记录。`debug` 可加更细诊断；密码不会写入日志或 `/status`。
 
 ### 真机验收清单（启用写路由之前）
 
@@ -141,7 +154,8 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 | `status_listen` | `127.0.0.1:9090` | 空字符串关闭状态 HTTP |
 | `router.url` | `https://192.168.88.1` | RouterOS 基址，不带路径 |
 | `router.username` | `rosflowd` | REST 用户名 |
-| `router.password_env` | `ROSFLOW_ROUTER_PASSWORD` | 读取密码的环境变量名（密码不要写入 JSON） |
+| `router.password` | `""` | 直接写 RouterOS 密码；非空时优先于环境变量。建议配置文件权限 0600 |
+| `router.password_env` | `ROSFLOW_ROUTER_PASSWORD` | 未设置 `router.password` 时读取该环境变量；二者至少一个有效 |
 | `router.insecure_tls` | true（自签示例） | 跳过 TLS 证书校验；有可信证书时设 false |
 | `router.request_timeout` | `10s` | 单次 REST 超时 |
 
@@ -169,7 +183,7 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 | `emergency_shed` | true | 达硬保护线时是否撤离活跃自有路由 |
 | `fast_gateway` | 必填（示例 pppoe-outF） | 高带宽 WAN F 网关 IP 或 PPPoE 接口名 |
 | `route_comment` | `rosflowd:elephant:v1` | 专属路由标记，1..200 字节，精确匹配所有权 |
-| `route_distance` | 1 | 新增托管 /32 路由的 RouterOS distance，范围 1..255；保持 1，仅用于同前缀竞争 |
+| `route_distance` | 10 | 新增托管 /32 路由的 RouterOS distance，范围 1..255，可在配置中修改 |
 | `max_routes` | 50000 | 托管路由上限，1..100000；满载只淘汰空闲历史 |
 | `idle_retention` | 24h | 空闲历史路由保留时间 |
 | `min_dwell` | 5m | 新路由最短驻留，之后才可能因低 CE 标待淘汰 |

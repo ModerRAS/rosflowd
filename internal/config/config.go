@@ -34,6 +34,7 @@ func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(d.Duration
 type RouterConfig struct {
 	URL            string   `json:"url"`
 	Username       string   `json:"username"`
+	Password       string   `json:"password,omitempty"`
 	PasswordEnv    string   `json:"password_env"`
 	InsecureTLS    bool     `json:"insecure_tls"`
 	RequestTimeout Duration `json:"request_timeout"`
@@ -123,7 +124,7 @@ func Default() Config {
 			EmergencyShed:             true,
 			FastGateway:               "",
 			RouteComment:              "rosflowd:elephant:v1",
-			RouteDistance:             1,
+			RouteDistance:             10,
 			MaxRoutes:                 50000,
 			IdleRetention:             Duration{24 * time.Hour},
 			MinDwell:                  Duration{5 * time.Minute},
@@ -190,8 +191,8 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Router.Username) == "" {
 		add("router.username must not be empty")
 	}
-	if strings.TrimSpace(c.Router.PasswordEnv) == "" {
-		add("router.password_env must not be empty")
+	if strings.TrimSpace(c.Router.Password) == "" && strings.TrimSpace(c.Router.PasswordEnv) == "" {
+		add("router.password or router.password_env must be set")
 	}
 	if c.Router.RequestTimeout.Duration < time.Second {
 		add("router.request_timeout must be at least 1s")
