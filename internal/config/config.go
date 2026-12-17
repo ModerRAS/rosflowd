@@ -113,7 +113,7 @@ func Default() Config {
 			StaleAfter:                  Duration{45 * time.Second},
 			ExcludeCIDRs:                append([]string(nil), defaultExclude...),
 			MinWindowBytes:              256 << 10,
-			MinConnectionSeconds:        2,
+			MinConnectionSeconds:        0,
 			ExpectedFlowActiveTimeout:   Duration{15 * time.Second},
 			ExpectedFlowInactiveTimeout: Duration{10 * time.Second},
 		},

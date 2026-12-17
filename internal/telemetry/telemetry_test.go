@@ -71,10 +71,11 @@ func TestFlowIntervalBytesConnectionSecondsAndActive(t *testing.T) {
 		t.Fatalf("active/eligible wrong: %+v", st)
 	}
 	// After active-timeout extrapolation the connection is no longer active,
-	// but the observed interval remains in the rolling window.
+	// but the observed interval and its efficiency evidence remain in the
+	// rolling window. Short completed bursts must stay eligible for routing.
 	snap = tel.Snapshot(end.Add(11 * time.Second))
 	st = snap.Stats[d]
-	if st.ActiveConnections != 0 || st.Eligible || st.WindowBytes != 1000 || !closeTo(st.ConnectionSeconds, 10, 1e-6) {
+	if st.ActiveConnections != 0 || !st.Eligible || st.WindowBytes != 1000 || !closeTo(st.ConnectionSeconds, 10, 1e-6) {
 		t.Fatalf("post-expiry stats wrong: %+v", st)
 	}
 	// Once the interval leaves the window both bytes and connection-seconds are gone.
@@ -111,6 +112,26 @@ func TestCompletedShortFlowBackfillsPastInterval(t *testing.T) {
 	st := tel.Snapshot(t0.Add(7 * time.Second)).Stats[netip.MustParseAddr(d)]
 	if st.WindowBytes != 500 || !closeTo(st.ConnectionSeconds, 2, 1e-6) || !closeTo(st.ActiveConnections, 1, 1e-9) {
 		t.Fatalf("backfilled short flow wrong: %+v", st)
+	}
+}
+
+func TestSubsecondBurstRemainsEligibleAfterItEnds(t *testing.T) {
+	t0 := time.Unix(1700000000, 0)
+	tel := testTelemetry(t, t0)
+	// Defaults have no minimum connection duration. A large burst lasting
+	// only 400ms must contribute slot time and remain a promotion candidate
+	// at the next tick, long after the short connection has closed.
+	tel.cfg.MinWindowBytes = 262144
+	tel.cfg.MinConnectionSeconds = 0
+	d := netip.MustParseAddr("203.0.113.21")
+	end := t0.Add(400 * time.Millisecond)
+	tel.ObserveMessage("e", dataMsg(1, flow(d.String(), "192.168.1.50", 443, 51001, 6, t0, end, 2<<20)), end)
+	st := tel.Snapshot(end.Add(16 * time.Second)).Stats[d]
+	if st.ActiveConnections != 0 || !st.Eligible || st.WindowBytes != 2<<20 {
+		t.Fatalf("completed subsecond burst should remain eligible: %+v", st)
+	}
+	if !closeTo(st.ConnectionSeconds, 0.4, 1e-6) || !closeTo(st.Efficiency, float64(2<<20)/0.4, 1e-3) {
+		t.Fatalf("subsecond slot accounting wrong: %+v", st)
 	}
 }
 

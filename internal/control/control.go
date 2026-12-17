@@ -197,7 +197,11 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 					s.evictStreak = 0
 				}
 			}
-		} else if !extraSet[ip] && obs.ActiveConnections > 0 && obs.Eligible && obs.Efficiency >= cutoff {
+		} else if !extraSet[ip] && obs.Eligible && obs.Efficiency >= cutoff {
+			// Route selection is predictive: a completed short burst with high
+			// slot efficiency can be promoted before its next connection arrives.
+			// ActiveConnections is not an admission prerequisite; it is used to
+			// estimate capacity and to avoid removing a route while in use.
 			s.promoteStreak++
 		} else {
 			s.promoteStreak = 0

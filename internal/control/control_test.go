@@ -96,6 +96,30 @@ func TestPromotionNeedsConsecutiveFreshCyclesAndEfficiencyThreshold(t *testing.T
 	}
 }
 
+func TestCompletedHighEfficiencyBurstPromotedWithoutActiveConnection(t *testing.T) {
+	cfg := testConfig()
+	ctrl := New(cfg, zeroPID())
+	high := netip.MustParseAddr("203.0.113.16")
+	low := netip.MustParseAddr("203.0.113.17")
+	t0 := time.Unix(1700000000, 0)
+	// Both bursts have already finished: ActiveConnections is zero at the tick.
+	// Their rolling-window slot efficiency is valid evidence for a persistent
+	// destination route, so the high-CE target must still be promoted.
+	first := map[netip.Addr]telemetry.IPStats{high: obs(0, 2000, true), low: obs(0, 100, true)}
+	d := ctrl.Evaluate(t0, snap(t0, true, first), nil, nil)
+	if len(d.Add) != 0 || d.CFEst != 0 {
+		t.Fatalf("first cycle: adds=%v cf=%v, want no add and no active capacity estimate", d.Add, d.CFEst)
+	}
+	t1 := t0.Add(30 * time.Second)
+	d = ctrl.Evaluate(t1, snap(t1, true, first), nil, nil)
+	if len(d.Add) != 1 || d.Add[0] != high {
+		t.Fatalf("completed burst should promote by efficiency, got %v", d.Add)
+	}
+	if d.Emergency || d.CFEst != 0 {
+		t.Fatalf("inactive flows must not be charged as active connections: %+v", d)
+	}
+}
+
 func TestHysteresisMinDwellEvictOnlyWhenIdle(t *testing.T) {
 	cfg := testConfig()
 	ctrl := New(cfg, zeroPID())
