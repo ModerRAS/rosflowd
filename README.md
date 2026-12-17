@@ -37,7 +37,7 @@ cutoff = base_cutoff_bytes_per_conn_sec * exp(-cutoff_scale * u)
 ```
 
 - `C_F_est < target` → u 增大 → cutoff 降低 → 逐步放宽准入；超过目标则升高阈值、淘汰低效目标。
-- 死区内保持输出；积分抗饱和；遥测不新鲜/序列缺口/无效时间戳时冻结 PID 并停止增删路由。
+- 死区内保持输出；积分抗饱和；遥测不新鲜/不可恢复的序列缺口/无效时间戳时冻结 PID 并停止增删路由。短暂乱序包在重组宽限内不判丢包。
 - 默认 `target_connections=2200`、`hard_limit_ests=2700`，为 3000 上限和估算误差留余量。默认增益（kp=0.6, ki=0.002, kd=0.2, cutoff_scale=2.0, max_output_step=0.2）只是保守起点，**必须**用真机流量与 `/status` 校准。
 - 防跳变默认：控制周期 30s、窗口 180s、warmup 60s、promote_ticks=2（约 60s 确认）、evict_ticks=3（约 90s）、keep_factor=0.8、min_dwell=5m、每周期最多新增 8/撤销 4、路由写操作限速 5 ops/s burst 10。
 - `emergency_shed=true`：估算 `C_F_est >= hard_limit_ests` 时停止新增并按 CE 从低到高撤离活跃托管路由，直到估算值回落。这会**中断被撤目标的已建立连接**；关闭则只停止新增，没有硬保护。
@@ -75,8 +75,8 @@ cutoff = base_cutoff_bytes_per_conn_sec * exp(-cutoff_scale * u)
    - `version=IPFIX`；`packet-sampling=no`（必须）；
    - `active-flow-timeout=15s`、`inactive-flow-timeout=10s`、`cache-entries=16k` 为起点，先在真机观察 CPU 与记录量；
    - 一个 target 指向运行 rosflowd 的 Linux IP:UDP 2055，`src-address` 可指定路由器源 IP；
-   - 启动后观察一两个模板刷新周期，确认 IPFIX 模板包含必要字段（src/dst IPv4、port、protocol、octetDeltaCount、flowStart/End 毫秒时间戳）。
-4. **REST 用户与 HTTPS**：创建只用于本程序的路由读写用户，启用 `www-ssl`（自签证书时配置 `router.insecure_tls=true`）；建议限制 `www-ssl` 只允许 Linux 主机源地址访问，密码只放 service 环境变量。
+- 启动后观察一两个模板刷新周期，确认 IPFIX 模板包含必要字段（src/dst IPv4、port、protocol、octetDeltaCount、流时间戳）。RouterOS 7.23.5 实测用 `flowStartSysUpTime(22)` / `flowEndSysUpTime(21)` 和 `systemInitTimeMilliseconds(160)`：程序从路由器 uptime 换算为 Unix 毫秒并处理 32 位毫秒回绕；也支持 flowStart/EndSeconds 与 flowStart/EndMilliseconds 直接字段（直接字段优先）。
+4. **REST 用户与 HTTPS**：创建只用于本程序的路由读写用户，启用 `www-ssl`（自签证书时配置 `router.insecure_tls=true`）；建议限制 `www-ssl` 只允许 Linux 主机源地址访问。密码可直接写入权限 0600 的 `router.password`，也可只放 service 环境变量供 `router.password_env` 读取。
 5. 确保 RouterOS 与 Linux 的时钟同步（NTP），流记录用路由器侧毫秒时间戳回填窗口。
 6. 不需要、也不要为 rosflowd 配置 mangle、address-list 或独立 routing table。
 
@@ -135,7 +135,7 @@ curl -s -i http://127.0.0.1:9090/healthz
 
 1. 用已知大文件下载核对：目的 IP 的 `window_bytes/throughput` 与接口计数同一数量级、`active_connections` 合理、方向正确；确认模板字段及 NAT 前后地址是否如假设。若方向/字段不符，先按实测适配，不能直接启用。
 2. 对比一个“多连接但总流量低”的目标，确认 `efficiency` 明显低于高吞吐目标。
-3. 校验 `/healthz`、丢包/序列缺口会标 `telemetry.healthy=false` 并冻结决策；恢复一个完整窗口后才重新健康。
+3. 校验 `/healthz`、不可恢复的丢包/序列缺口会标 `telemetry.healthy=false` 并冻结决策；恢复一个完整窗口后才重新健康。RouterOS UDP 包偶有乱序，小幅乱序在重组宽限内不会冻结遥测。
 4. 备份路由器配置/路由表，人工核对默认路由、自有 comment 与冲突。
 5. 将 `dry_run` 改为 `false`，建议先用很小 `max_routes`（如 100）、保守 `target_connections`、低负载测试路由新增/删除和 NAT 回程正常，再逐步放开；观察 RouterOS CPU、路由写入速度、F 的并发连接是否稳定接近目标而非越过 3000。
 6. 要停止时直接 systemctl stop：进程不会删路由；需要清理时人工删除带专属 comment 的自有路由（或等以后手工维护，不会自动过期）。
@@ -201,13 +201,13 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 
 - **Traffic Flow 是估算，不是 conntrack 精确表**：流记录要等超时/再次上报才到；短连接可能延迟才见到，活跃连接数有外推误差；UDP 丢包会少计。`C_F_est` 不是 RouterOS 内核精确 3000 计数，目标/硬保护值是软控制，不能阻止单个 IP 在采样间隔内突发数千连接。
 - **可见性**：Traffic Flow 只统计经 RouterOS CPU 的流量；硬件卸载/部分 FastTrack 流量可能看不到。必须用已知下载核对；若关键流量被卸载，本程序统计不到。
-- **方向与字段**：假定导出方向为远端 D → 本侧的回复流，源地址 D 为被统计目的 IP；模板必须含 IPFIX 毫秒时间戳。不同 RouterOS 版本/NAT 配置需先 dry-run 校准，不匹配时不应启用写入。
+- **方向与字段**：假定导出方向为远端 D → 本侧的回复流，源地址 D 为被统计目的 IP；模板必须含可用的流起止时间戳。RouterOS 7.23.5 的实测模板使用 sysUptime + systemInitTimeMilliseconds，已由解码器支持；其它 RouterOS 版本、不同模板或 NAT 配置仍需先 dry-run 核对，不匹配时不应启用写入。
 - **时钟**：回填与活跃外推使用流时间戳，路由器与 Linux 应 NTP 同步；时钟偏差会扭曲窗口。
-- **UDP 单播**：仅一个 exporter、一个 rosflowd 实例；重复导出或重复实例会重复计数。序列缺口/异常时间戳会使遥测不健康一整窗口并冻结控制。
+- **UDP 单播与乱序**：仅一个 exporter、一个 rosflowd 实例；重复导出或重复实例会重复计数。RouterOS 的 UDP 导出包可能乱序：程序立即计入收到的记录数据，并按序列号在约 1 秒重组宽限内等待空洞补齐；超过宽限的缺口、异常时间戳或过期数据才使遥测不健康并冻结控制。
 - **路由切换中断**：新增/撤销 /32 路由可能影响已建立连接；不提供无缝迁移。紧急撤离也会断流。
 - **仅 IPv4**：IPv6 流不参与。
 - **低配/内存**：几万条静态路由需要足够 RAM/FIB；虽有 512MB 可用通常可行，但路由批量导入/回收与 RouterOS CPU 需真实硬件测量。本程序只把历史池限制在 `max_routes`，不承诺任意硬件无感。
-- **真机未自动测试**：仓库测试用合成 IPFIX/假 RouterOS REST 验证逻辑与安全规则；RouterOS 7.23.5 的 `.proplist` 过滤、IPFIX 字段、路由 comment/REST 行为必须以真机 dry-run 验收为准。
+- **真机验证范围**：截至 v0.2.3，已在 RouterOS 7.23.5 测试环境用真实 Traffic Flow 验证模板/时间戳解码、UDP 乱序容忍、`.proplist`/comment 过滤，以及 REST 新建和删除带专属 comment 的自有 `/32` 路由（distance 10）。自动增删自测只使用隔离 comment 与 TEST-NET 合成流；真实生产目标仍须先 dry-run 校准方向、NAT、默认路由、并发估算和回退路径，不能把自测等同于生产放量验证。
 
 ## 8. 构建与测试
 
@@ -215,8 +215,8 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 gofmt -w cmd internal
 go test ./... -count=1
 go vet ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.2.0" -o rosflowd-linux-amd64 ./cmd/rosflowd
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.2.0" -o rosflowd-linux-arm64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.2.3" -o rosflowd-linux-amd64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.2.3" -o rosflowd-linux-arm64 ./cmd/rosflowd
 ```
 
 测试覆盖：配置校验；IPFIX 模板/时间戳/序列；流区间字节/连接槽秒/重复报告去重/失序/缺口冻结/窗口滑动；PID 符号、死区、抗饱和、斜率限制、冻结恢复；连续确认/滞回/最短驻留/容量只驱逐空闲/紧急撤离；自有 comment 与冲突保护、REST 过滤和限速；假 RouterOS REST 与真实 UDP IPFIX 的端到端测试。
@@ -226,14 +226,14 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main
 `.github/workflows/ci.yml`：
 
 - 推送到 `main`、Pull Request 或手动触发时：检查 `gofmt`、`go vet ./...`、`go test ./... -count=1`，并交叉编译 linux/amd64、linux/arm64 做构建冒烟。
-- 推送形如 `v0.2.0` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
+- 推送形如 `v0.2.3` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
 
 ```bash
-git tag -a v0.2.0 -m "rosflowd v0.2.0"
-git push origin v0.2.0
+git tag -a v0.2.3 -m "rosflowd v0.2.3"
+git push origin v0.2.3
 ```
 
-本地 `make dist VERSION=0.2.0` 与 CI 使用相同构建方式；Release 的版本号来自 tag（去掉前缀 `v`），会覆盖 `cmd/rosflowd/main.go` 里的默认版本。
+本地 `make dist VERSION=0.2.3` 与 CI 使用相同构建方式；Release 的版本号来自 tag（去掉前缀 `v`），会覆盖 `cmd/rosflowd/main.go` 里的默认版本。
 
 ## 10. 文件
 

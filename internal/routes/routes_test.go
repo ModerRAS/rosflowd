@@ -99,6 +99,13 @@ func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "delete failed", http.StatusInternalServerError)
 			return
 		}
+		// RouterOS requires the literal RouterOS resource id in the URL path; a
+		// percent-encoded asterisk fails on the real device even though r.URL.Path
+		// would decode it back to '*'. Assert the raw request target here.
+		if !strings.HasPrefix(r.RequestURI, "/rest/ip/route/*") {
+			http.Error(w, "missing or invalid resource identifier", http.StatusBadRequest)
+			return
+		}
 		id := strings.TrimPrefix(r.URL.Path, "/rest/ip/route/")
 		f.deleteIDs = append(f.deleteIDs, id)
 		for i, rt := range f.routes {

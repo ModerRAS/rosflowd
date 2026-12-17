@@ -15,8 +15,9 @@
 #      with exact comment "rosflowd:elephant:v1" and gateway=fast_gateway,
 #      with distance=control.route_distance (default 10, configurable 1..255).
 #      It never touches other routes or the default route.
-#   4. Create a least-privilege REST API user over HTTPS (www-ssl) and put
-#      the password in the Linux service's ROSFLOW_ROUTER_PASSWORD env var.
+#   4. Create a least-privilege REST API user over HTTPS (www-ssl). Put its
+#      password in the 0600 Linux config's router.password (or only in the
+#      service's ROSFLOW_ROUTER_PASSWORD env var for router.password_env).
 #      RouterOS policy names vary slightly by release; verify the user can
 #      GET/PUT/DELETE /rest/ip/route and cannot log in insecurely from WAN.
 #      Example (choose a strong password outside this file):
