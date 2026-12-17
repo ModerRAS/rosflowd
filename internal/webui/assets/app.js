@@ -227,6 +227,7 @@
     setText('runtimeMaxRoutes', fmtNum(rt.max_routes || 0, 0));
     setText('runtimeTiming', fmtNum(rt.control_interval_seconds || 0, 0) + 's / ' + fmtNum(rt.window_seconds || 0, 0) + 's / ' + fmtNum(rt.warmup_seconds || 0, 0) + 's');
     setText('runtimeListen', rt.listen || '—');
+    setText('runtimeFastInterfaceID', rt.fast_interface_id ? String(rt.fast_interface_id) : '未配置');
   }
 
   function renderTelemetryDetails(tel, diag, rt) {
@@ -250,6 +251,14 @@
     setText('diagSeqGaps', fmtNum(diag.sequence_gaps || 0, 0));
     setText('diagDupMsgs', fmtNum(diag.duplicate_messages || 0, 0));
     setText('diagDecodeErrors', fmtNum(diag.decode_errors || 0, 0));
+    var slots = tel.slots || {};
+    setText('diagSlotRaw', slots.configured ? fmtNum(slots.raw_total || 0, 0) : '未配置');
+    setText('diagSlotGuard', slots.configured ? fmtNum(slots.guarded || 0, 0) : '未配置');
+    setText('diagSlotFactor', slots.configured ? '×' + fmtNum(slots.safety_factor, 2) + ' / ' + fmtNum(slots.fast_interface_id, 0) : '—');
+    setText('diagSlotTCPEst', slots.configured ? fmtNum(slots.tcp_established || 0, 0) : '—');
+    setText('diagSlotTCPClose', slots.configured ? fmtNum(slots.tcp_closing || 0, 0) : '—');
+    setText('diagSlotTCPSyn', slots.configured ? fmtNum(slots.tcp_handshake_only || 0, 0) : '—');
+    setText('diagSlotOtherProtos', slots.configured ? fmtNum(slots.udp || 0, 0) + ' / ' + fmtNum(slots.icmp || 0, 0) + ' / ' + fmtNum(slots.other || 0, 0) : '—');
   }
 
   function statusRank(r) {

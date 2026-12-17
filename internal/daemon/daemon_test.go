@@ -159,6 +159,7 @@ func newHarness(t *testing.T, fake *fakeRM, mutate func(*config.Config)) *harnes
 	cfg.Control.RouteComment = testComment
 	cfg.PID = zeroPID()
 	cfg.DryRun = false
+	cfg.Telemetry.FastInterfaceID = 16
 	cfg.StatusListen = ""
 	if mutate != nil {
 		mutate(&cfg)
@@ -176,6 +177,10 @@ func newHarness(t *testing.T, fake *fakeRM, mutate func(*config.Config)) *harnes
 		InactiveTimeout: cfg.Telemetry.ExpectedFlowInactiveTimeout.Duration,
 		MinWindowBytes:  cfg.Telemetry.MinWindowBytes, MinConnectionSeconds: cfg.Telemetry.MinConnectionSeconds,
 		CandidatePrefixes: cand, ExcludePrefixes: excl,
+		FastInterfaceID: cfg.Telemetry.FastInterfaceID, SlotUDPHold: cfg.Telemetry.SlotUDPHold.Duration,
+		SlotTCPEstablishedHold: cfg.Telemetry.SlotTCPEstablishedHold.Duration, SlotTCPClosingHold: cfg.Telemetry.SlotTCPClosingHold.Duration,
+		SlotTCPHandshakeHold: cfg.Telemetry.SlotTCPHandshakeHold.Duration, SlotICMPHold: cfg.Telemetry.SlotICMPHold.Duration,
+		SlotOtherHold: cfg.Telemetry.SlotOtherHold.Duration, SlotSafetyFactor: cfg.Telemetry.SlotSafetyFactor,
 	}, h.now)
 	if err != nil {
 		t.Fatal(err)

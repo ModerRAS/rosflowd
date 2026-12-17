@@ -1,4 +1,4 @@
-VERSION ?= 0.2.4
+VERSION ?= 0.2.5
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
 .PHONY: fmt test vet build-linux dist

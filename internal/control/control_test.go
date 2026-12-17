@@ -120,6 +120,43 @@ func TestCompletedHighEfficiencyBurstPromotedWithoutActiveConnection(t *testing.
 	}
 }
 
+func TestGuardedFastSlotsReplaceOwnedActiveOnlyEstimate(t *testing.T) {
+	cfg := testConfig()
+	cfg.TargetConnections = 2200
+	cfg.HardLimitEsts = 2700
+	ctrl := New(cfg, zeroPID())
+	ip := netip.MustParseAddr("203.0.113.90")
+	baseline := netip.MustParseAddr("1.1.1.1")
+	now := time.Unix(1700000000, 0)
+	s := snap(now, true, map[netip.Addr]telemetry.IPStats{ip: obs(500, 100, true)})
+	// 240 raw occupied F slots, rounded up by 1.25 => 300 guard. The old
+	// estimate would have used 500 active owned connections plus ignored the
+	// pre-existing F baseline entirely.
+	s.Slots = telemetry.SlotStats{Configured: true, FastInterfaceID: 16, RawTotal: 240, Guarded: 300}
+	d := ctrl.Evaluate(now, s, []netip.Addr{ip}, []netip.Addr{baseline})
+	if d.CFEst != 300 || d.Error <= 0.86 || d.Error >= 0.87 {
+		t.Fatalf("guard estimate not used as C_F_est: %+v", d)
+	}
+	// Crossing the hard limit is detected from total F slots even when only
+	// a small subset of owned targets happens to have IPFIX-active flows.
+	s.Slots = telemetry.SlotStats{Configured: true, RawTotal: 2200, Guarded: 2750}
+	d = ctrl.Evaluate(now.Add(30*time.Second), s, []netip.Addr{ip}, nil)
+	if !d.Emergency || len(d.Add) != 0 {
+		t.Fatalf("guarded F saturation did not stop admissions: %+v", d)
+	}
+}
+
+func TestLegacyActiveEstimateStillUsedWithoutSlotConfiguration(t *testing.T) {
+	cfg := testConfig()
+	ctrl := New(cfg, zeroPID())
+	ip := netip.MustParseAddr("203.0.113.91")
+	now := time.Unix(1700000000, 0)
+	d := ctrl.Evaluate(now, snap(now, true, map[netip.Addr]telemetry.IPStats{ip: obs(7, 100, true)}), []netip.Addr{ip}, nil)
+	if d.CFEst != 7 {
+		t.Fatalf("dry-run legacy fallback changed: %+v", d)
+	}
+}
+
 func TestHysteresisMinDwellEvictOnlyWhenIdle(t *testing.T) {
 	cfg := testConfig()
 	ctrl := New(cfg, zeroPID())

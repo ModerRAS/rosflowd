@@ -50,6 +50,18 @@ type TelemetryConfig struct {
 	MinConnectionSeconds        float64  `json:"min_connection_seconds"`
 	ExpectedFlowActiveTimeout   Duration `json:"expected_flow_active_timeout"`
 	ExpectedFlowInactiveTimeout Duration `json:"expected_flow_inactive_timeout"`
+	// FastInterfaceID is RouterOS' interface index for WAN F as exported in
+	// IPFIX ingress/egressInterface. It is distinct from the REST .id.
+	FastInterfaceID uint32 `json:"fast_interface_id"`
+	// Idle connection slots remain in conntrack after IPFIX stops reporting.
+	// Holds estimate that occupancy from passive bidirectional flow records.
+	SlotUDPHold            Duration `json:"slot_udp_hold"`
+	SlotTCPEstablishedHold Duration `json:"slot_tcp_established_hold"`
+	SlotTCPClosingHold     Duration `json:"slot_tcp_closing_hold"`
+	SlotTCPHandshakeHold   Duration `json:"slot_tcp_handshake_hold"`
+	SlotICMPHold           Duration `json:"slot_icmp_hold"`
+	SlotOtherHold          Duration `json:"slot_other_hold"`
+	SlotSafetyFactor       float64  `json:"slot_safety_factor"`
 }
 
 type ControlConfig struct {
@@ -116,6 +128,13 @@ func Default() Config {
 			MinConnectionSeconds:        0,
 			ExpectedFlowActiveTimeout:   Duration{15 * time.Second},
 			ExpectedFlowInactiveTimeout: Duration{10 * time.Second},
+			SlotUDPHold:                 Duration{time.Minute},
+			SlotTCPEstablishedHold:      Duration{24 * time.Hour},
+			SlotTCPClosingHold:          Duration{time.Minute},
+			SlotTCPHandshakeHold:        Duration{15 * time.Second},
+			SlotICMPHold:                Duration{30 * time.Second},
+			SlotOtherHold:               Duration{5 * time.Minute},
+			SlotSafetyFactor:            1.25,
 		},
 		Control: ControlConfig{
 			Interval:                  Duration{30 * time.Second},
@@ -239,6 +258,21 @@ func (c *Config) Validate() error {
 	}
 	if !finite(t.MinConnectionSeconds) || t.MinConnectionSeconds < 0 {
 		add("telemetry.min_connection_seconds must be a non-negative finite number")
+	}
+	if !c.DryRun && t.FastInterfaceID == 0 {
+		add("telemetry.fast_interface_id must be the WAN F IPFIX interface index when dry_run=false; ignoring idle F connections is unsafe")
+	}
+	for name, v := range map[string]time.Duration{
+		"slot_udp_hold": t.SlotUDPHold.Duration, "slot_tcp_established_hold": t.SlotTCPEstablishedHold.Duration,
+		"slot_tcp_closing_hold": t.SlotTCPClosingHold.Duration, "slot_tcp_handshake_hold": t.SlotTCPHandshakeHold.Duration,
+		"slot_icmp_hold": t.SlotICMPHold.Duration, "slot_other_hold": t.SlotOtherHold.Duration,
+	} {
+		if v <= 0 {
+			add("telemetry." + name + " must be positive")
+		}
+	}
+	if !finite(t.SlotSafetyFactor) || t.SlotSafetyFactor < 1 || t.SlotSafetyFactor > 10 {
+		add("telemetry.slot_safety_factor must be between 1 and 10")
 	}
 
 	cc := &c.Control

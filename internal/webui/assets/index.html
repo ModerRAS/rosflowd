@@ -85,7 +85,7 @@
     <section class="two-col">
       <article class="card chart-card">
         <div class="card-head">
-          <div><h2>快线估算并发走势</h2><p class="card-sub">横轴为本次打开页面后的采样时间；纵轴为估算活跃连接数。</p></div>
+          <div><h2>快线 conntrack 槽占用估算走势</h2><p class="card-sub">被动 IPFIX + 传输层驻留模型；含原有策略路由和空闲未关闭连接，应用安全系数后作为 PID 的 C_F_est。</p></div>
           <div class="legend" aria-label="图例">
             <span class="legend-item"><i class="dot dot-fast"></i> C_F_est</span>
             <span class="legend-item"><i class="dot dot-target"></i> 目标</span>
@@ -149,7 +149,7 @@
             <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="window_bytes">窗口下载量 <span class="sort-ind"></span></button></th>
             <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="throughput_bps">下载速率 <span class="sort-ind"></span></button></th>
             <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="efficiency_bytes_per_conn_sec">连接效率 CE <span class="sort-ind"></span></button></th>
-            <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="active_connections">活跃连接估算 <span class="sort-ind"></span></button></th>
+            <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="active_connections">短时活跃流估算 <span class="sort-ind"></span></button></th>
             <th scope="col" class="num"><button type="button" class="sort-btn" data-sort="connection_seconds">连接槽秒 <span class="sort-ind"></span></button></th>
             <th scope="col"><button type="button" class="sort-btn" data-sort="status">状态 <span class="sort-ind"></span></button></th>
           </tr></thead>
@@ -198,12 +198,20 @@
           <div><span>序列缺口</span><strong id="diagSeqGaps">—</strong></div>
           <div><span>重复消息</span><strong id="diagDupMsgs">—</strong></div>
           <div><span>解码错误</span><strong id="diagDecodeErrors">—</strong></div>
+          <div><span>F 占用槽原始估算</span><strong id="diagSlotRaw">—</strong></div>
+          <div><span>F 保护估算（PID 使用）</span><strong id="diagSlotGuard">—</strong></div>
+          <div><span>F 安全系数 / 接口索引</span><strong id="diagSlotFactor">—</strong></div>
+          <div><span>F：TCP established 驻留</span><strong id="diagSlotTCPEst">—</strong></div>
+          <div><span>F：TCP closing 驻留</span><strong id="diagSlotTCPClose">—</strong></div>
+          <div><span>F：TCP 仅握手 / 关闭观察</span><strong id="diagSlotTCPSyn">—</strong></div>
+          <div><span>F：UDP / ICMP / 其他驻留</span><strong id="diagSlotOtherProtos">—</strong></div>
         </div>
         <div class="subblock"><h3>运行配置</h3><dl class="kv-list">
           <div><dt>fast_gateway</dt><dd id="runtimeFastGateway">—</dd></div>
           <div><dt>route_distance</dt><dd id="runtimeRouteDistance">—</dd></div>
           <div><dt>route_comment</dt><dd><code id="runtimeRouteComment">—</code></dd></div>
           <div><dt>max_routes</dt><dd id="runtimeMaxRoutes">—</dd></div>
+          <div><dt>fast_interface_id（IPFIX ifIndex）</dt><dd id="runtimeFastInterfaceID">—</dd></div>
           <div><dt>控制周期 / 窗口 / warmup</dt><dd id="runtimeTiming">—</dd></div>
           <div><dt>UDP 监听</dt><dd><code id="runtimeListen">—</code></dd></div>
         </dl></div>

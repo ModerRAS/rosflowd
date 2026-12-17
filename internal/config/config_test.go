@@ -14,6 +14,7 @@ func validConfig() Config {
 	c.Router.URL = "https://192.168.88.1"
 	c.Telemetry.CandidateCIDRs = []string{"0.0.0.0/0"}
 	c.Control.FastGateway = "pppoe-outF"
+	c.Telemetry.FastInterfaceID = 16
 	return c
 }
 
@@ -76,6 +77,9 @@ func TestValidationRejectsBadValues(t *testing.T) {
 		{"keep factor zero", func(c *Config) { c.Control.KeepFactor = 0 }, "keep_factor"},
 		{"no adds", func(c *Config) { c.Control.MaxAddsPerCycle = 0 }, "max_adds_per_cycle"},
 		{"bad interval", func(c *Config) { c.Control.Interval = Duration{} }, "control.interval"},
+		{"missing fast interface", func(c *Config) { c.DryRun = false; c.Telemetry.FastInterfaceID = 0 }, "fast_interface_id"},
+		{"zero slot hold", func(c *Config) { c.Telemetry.SlotUDPHold = Duration{} }, "slot_udp_hold"},
+		{"unsafe slot factor", func(c *Config) { c.Telemetry.SlotSafetyFactor = 0.5 }, "slot_safety_factor"},
 		{"bad pid", func(c *Config) { c.PID.KP = -1 }, "pid.kp"},
 		{"bad log level", func(c *Config) { c.LogLevel = "loud" }, "log_level"},
 		{"router path", func(c *Config) { c.Router.URL = "https://router/rest" }, "must not contain a path"},
