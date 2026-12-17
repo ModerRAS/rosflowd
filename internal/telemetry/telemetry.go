@@ -491,7 +491,13 @@ func (t *Telemetry) Snapshot(now time.Time) Snapshot {
 		if s.connSec > 0 {
 			ce = s.bytes / s.connSec
 		}
-		eligible := s.active > 0 && s.bytes >= float64(t.cfg.MinWindowBytes) &&
+		// Eligibility describes the observed per-slot efficiency, not whether a
+		// connection happens to be open at the control tick. Short bursts have
+		// normally already ended when the tick fires; they still carry bytes and
+		// connection-slot time in the rolling window and are useful evidence for
+		// a persistent destination route. ActiveConnections remains an explicit
+		// independent estimate used for capacity and safe route removal.
+		eligible := s.bytes >= float64(t.cfg.MinWindowBytes) &&
 			s.connSec >= t.cfg.MinConnectionSeconds && ce > 0
 		stats[ip] = IPStats{
 			WindowBytes:       uint64(math.Round(s.bytes)),

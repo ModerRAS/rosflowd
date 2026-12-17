@@ -30,7 +30,7 @@
       "240.0.0.0/4"
     ],
     "min_window_bytes": 262144,
-    "min_connection_seconds": 2,
+    "min_connection_seconds": 0,
     "expected_flow_active_timeout": "15s",
     "expected_flow_inactive_timeout": "10s"
   },
