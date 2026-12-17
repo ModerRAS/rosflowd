@@ -129,17 +129,26 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 	}
 
 	cf := 0.0
-	for ip := range ownedSet {
-		if obs, ok := snap.Stats[ip]; ok {
-			cf += obs.ActiveConnections
+	if snap.Slots.Configured {
+		// F-slot occupancy includes original policy-routed traffic and idle
+		// conntrack-resident flows that short-term IPFIX activity misses.
+		// Never add owned/extras on top: they are already represented.
+		cf = float64(snap.Slots.Guarded)
+	} else {
+		// Legacy estimate for dry-run diagnostics only. Live mode refuses to
+		// start without a configured fast interface index.
+		for ip := range ownedSet {
+			if obs, ok := snap.Stats[ip]; ok {
+				cf += obs.ActiveConnections
+			}
 		}
-	}
-	for ip := range extraSet {
-		if ownedSet[ip] {
-			continue
-		}
-		if obs, ok := snap.Stats[ip]; ok {
-			cf += obs.ActiveConnections
+		for ip := range extraSet {
+			if ownedSet[ip] {
+				continue
+			}
+			if obs, ok := snap.Stats[ip]; ok {
+				cf += obs.ActiveConnections
+			}
 		}
 	}
 

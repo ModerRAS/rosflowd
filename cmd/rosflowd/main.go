@@ -19,7 +19,7 @@ import (
 	"rosflowd/internal/telemetry"
 )
 
-var version = "0.2.4"
+var version = "0.2.5"
 
 func main() { os.Exit(run()) }
 
@@ -102,6 +102,14 @@ func run() int {
 		MinWindowBytes:       cfg.Telemetry.MinWindowBytes,
 		MinConnectionSeconds: cfg.Telemetry.MinConnectionSeconds,
 		CandidatePrefixes:    candidate, ExcludePrefixes: exclude,
+		FastInterfaceID:        cfg.Telemetry.FastInterfaceID,
+		SlotUDPHold:            cfg.Telemetry.SlotUDPHold.Duration,
+		SlotTCPEstablishedHold: cfg.Telemetry.SlotTCPEstablishedHold.Duration,
+		SlotTCPClosingHold:     cfg.Telemetry.SlotTCPClosingHold.Duration,
+		SlotTCPHandshakeHold:   cfg.Telemetry.SlotTCPHandshakeHold.Duration,
+		SlotICMPHold:           cfg.Telemetry.SlotICMPHold.Duration,
+		SlotOtherHold:          cfg.Telemetry.SlotOtherHold.Duration,
+		SlotSafetyFactor:       cfg.Telemetry.SlotSafetyFactor,
 	}, time.Now())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rosflowd:", err)

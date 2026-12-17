@@ -93,6 +93,7 @@ type TelemetryStatus struct {
 	LastRecordAt time.Time             `json:"last_record_at,omitempty"`
 	ActiveFlows  int                   `json:"active_flows"`
 	Diagnostics  telemetry.Diagnostics `json:"diagnostics"`
+	Slots        telemetry.SlotStats   `json:"slots"`
 }
 
 type IPStatus struct {
@@ -141,6 +142,8 @@ type RuntimeStatus struct {
 	PromoteTicks           int     `json:"promote_ticks"`
 	EvictTicks             int     `json:"evict_ticks"`
 	KeepFactor             float64 `json:"keep_factor"`
+	FastInterfaceID        uint32  `json:"fast_interface_id"`
+	SlotSafetyFactor       float64 `json:"slot_safety_factor"`
 }
 
 type Daemon struct {
@@ -267,6 +270,7 @@ func (d *Daemon) telemetryStatus(snap telemetry.Snapshot) TelemetryStatus {
 	return TelemetryStatus{
 		Healthy: snap.Healthy, Reasons: snap.Reasons, LastRecordAt: snap.LastRecordAt,
 		ActiveFlows: snap.ActiveFlows, Diagnostics: snap.Diagnostics,
+		Slots: snap.Slots,
 	}
 }
 
@@ -284,6 +288,8 @@ func (d *Daemon) storeStatus(s Status) {
 		PromoteTicks:           d.cfg.Control.PromoteTicks,
 		EvictTicks:             d.cfg.Control.EvictTicks,
 		KeepFactor:             d.cfg.Control.KeepFactor,
+		FastInterfaceID:        d.cfg.Telemetry.FastInterfaceID,
+		SlotSafetyFactor:       d.cfg.Telemetry.SlotSafetyFactor,
 	}
 	// Strip monotonic clock reading for stable JSON.
 	s.Time = s.Time.Round(0)

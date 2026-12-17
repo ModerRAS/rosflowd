@@ -18,14 +18,19 @@ const (
 // Record is the subset of a flow record rosflowd uses. Octets and Packets are
 // the deltas carried by this record (IPFIX octetDeltaCount/packetDeltaCount).
 type Record struct {
-	DomainID         uint32
-	SrcAddress       netip.Addr
-	DstAddress       netip.Addr
-	SrcPort          uint16
-	DstPort          uint16
-	Protocol         uint8
-	Octets           uint64
-	Packets          uint64
+	DomainID   uint32
+	SrcAddress netip.Addr
+	DstAddress netip.Addr
+	SrcPort    uint16
+	DstPort    uint16
+	Protocol   uint8
+	Octets     uint64
+	Packets    uint64
+	// RouterOS exports interface indices and TCP flags in its Traffic Flow
+	// template. These are used only for passive F-slot occupancy accounting.
+	IngressInterface uint32
+	EgressInterface  uint32
+	TCPControlBits   uint8
 	FlowEndReason    uint8
 	HasFlowEndReason bool
 	StartMillis      uint64 // flowStartMilliseconds (or flowStartSeconds*1000)
@@ -410,6 +415,18 @@ func extractRecord(data []byte, fields []Field, ipfix bool) (Record, int, bool, 
 		case 4: // protocolIdentifier
 			if length == 1 {
 				rec.Protocol = v[0]
+			}
+		case 6: // tcpControlBits
+			if length == 1 {
+				rec.TCPControlBits = v[0]
+			}
+		case 10: // ingressInterface
+			if length == 4 {
+				rec.IngressInterface = binary.BigEndian.Uint32(v)
+			}
+		case 14: // egressInterface
+			if length == 4 {
+				rec.EgressInterface = binary.BigEndian.Uint32(v)
 			}
 		case 7: // sourceTransportPort
 			if length == 2 {

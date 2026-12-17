@@ -20,8 +20,8 @@ CE_i = B_i(W) / S_i(W)    单位：bytes / connection-second
 
 1. RouterOS 以 IPFIX 被动推送两条 WAN 的流记录（不采样；无 per-flow 实时查询）。
 2. `rosflowd` 用流开始/结束时间戳、增量字节和五元组去重，维护每目的 IP 的窗口 `B_i`、`S_i`、`CE_i` 和估算活跃连接数。
-3. 每 **30s**（默认）才做一次控制评估；PID 根据 F 上托管目标估算并发 `C_F_est` 调整效率阈值 `cutoff`，不按秒改路由。
-4. **短突发也是有效样本**：`eligible` 取决于滚动窗口内的字节、连接槽秒、`CE_i > 0`，不要求控制 tick 那一刻仍有活跃连接。目标连续 `promote_ticks` 个周期满足 `CE_i >= cutoff` 才新增；一条已经下完并关闭的高效率短连接，仍可在下一个 tick 将该目标写入 F，让它的后续连接直接命中。`active_connections` 只用于容量估算和安全删路由，不作为入选前提。
+3. 每 **30s**（默认）才做一次控制评估；PID 根据 F 上**被动估算的 conntrack 占用槽** `C_F_est` 调整效率阈值 `cutoff`，不按秒改路由，也不读取 conntrack 表。
+4. **短突发也是有效样本**：`eligible` 取决于滚动窗口内的字节、连接槽秒、`CE_i > 0`，不要求控制 tick 那一刻仍有活跃连接。目标连续 `promote_ticks` 个周期满足 `CE_i >= cutoff` 才新增；一条已经下完并关闭的高效率短连接，仍可在下一个 tick 将该目标写入 F，让它的后续连接直接命中。`active_connections` 是短时 IPFIX 活跃流估算，**不是** `C_F_est`，也不作为入选前提。
 5. 已有路由有 `keep_factor` 滞回、`evict_ticks` 连续确认、`min_dwell` 最短驻留和每周期新增/撤销上限；活跃路由绝不因低效被撤（紧急保护除外）。空闲的历史高流量路由保留 `idle_retention`（默认 24h），使路由池可积累大量历史重目标；路由闲置本身不占 F 的连接，只有之后真实流经它的连接才计入。
 6. 选中目标写入 RouterOS `main` 表：`D/32 -> fast_gateway`，带专属 comment。默认路由必须只走 WAN O。
 
@@ -42,6 +42,20 @@ cutoff = base_cutoff_bytes_per_conn_sec * exp(-cutoff_scale * u)
 - 防跳变默认：控制周期 30s、窗口 180s、warmup 60s、promote_ticks=2（约 60s 确认）、evict_ticks=3（约 90s）、keep_factor=0.8、min_dwell=5m、每周期最多新增 8/撤销 4、路由写操作限速 5 ops/s burst 10。
 - `emergency_shed=true`：估算 `C_F_est >= hard_limit_ests` 时停止新增并按 CE 从低到高撤离活跃托管路由，直到估算值回落。这会**中断被撤目标的已建立连接**；关闭则只停止新增，没有硬保护。
 
+### F conntrack 占用槽估算（v0.2.5，修复 10 倍低估）
+
+旧版把「最近一个 active timeout 内报告过的托管目标流」之和当成 `C_F_est`；实测只能看到二十几条，而 F 的真实 `connection-mark` 有约 250 条。原因有两部分：① F 上原有策略路由/路由器自身流量从未计入；② conntrack 中大量 TCP `established` 剩余超时约 24h、UDP 约 3min，即使已无数据包仍占槽，而 IPFIX active-flow 在约 15s 后就判不活跃。
+
+v0.2.5 只使用被动 IPFIX，不查询连接表：
+
+- Decode `ingressInterface(10)`、`egressInterface(14)`、`tcpControlBits(6)`；把经过 `telemetry.fast_interface_id`（F 的 IPFIX ifIndex，测试机 `pppoe-out1=16`、`ether2=2`，不是 REST `.id`）的**两个方向**记录按远端端点、原本地端口、协议合并成一条 conversation，避免一条双向 NAT 连接算两次。
+- 按传输层建立驻留模型：TCP `established`（确认过不带 SYN 的 ACK/data）在未见 FIN/RST 时保守保留 `slot_tcp_established_hold`（默认 24h）；FIN/RST 关闭后保留 `slot_tcp_closing_hold`（1m）；仅 SYN/SYNACK 的模糊流只保留 `slot_tcp_handshake_hold`（15s），避免把短握手误当 24h 长连接而累计膨胀。UDP 保留 `slot_udp_hold`（1m），ICMP 30s，其他协议 5m，均可配置。
+- `telemetry.slots.raw_total` 是模型原始占用估算；`guarded = ceil(raw_total × slot_safety_factor)`（默认 1.25）作为 PID 的 `C_F_est`。它已包含 F 上所有被动可见流量（含原策略路由），控制器不再把 owned/extra 再相加。
+- `slot_configured=false` 时 `C_F_est` 回退旧估算仅供 dry-run 诊断；**`dry_run=false` 且 `fast_interface_id=0` 会被配置校验拒绝**，避免再次按低估的并发放量。
+- 这是面向容量保护的**保守占用槽模型，不是 conntrack 精确计数或硬件级上限**：依赖 RouterOS timeout（改变 `ip/firewall/connection/tracking` 后应同步校准 hold）、依赖模板确实导出接口/控制位；NAT 端口重映射可能使双向无法合并而偏保守；极低流量时长时间完全静默的连接可能被低估。先用 `dry_run=true` 对比 `/status.telemetry.slots` 与实际占用，再恢复写入。
+
+本次测试机：临时把 `target_connections` 降到 **200** 观察（`hard_limit_ests=2700`、`dry_run=false`、`max_routes=50000`）；校正后的 `C_F_est` 约为真实 F 连接数的 1.4 倍，PID 因估算高于临时目标自动抬高 cutoff、停止新增；这是临时安全设置，不是默认值。
+
 ## 3. 路由所有权与安全性
 
 `rosflowd` 只管理同时满足以下条件的路由：
@@ -57,7 +71,7 @@ cutoff = base_cutoff_bytes_per_conn_sec * exp(-cutoff_scale * u)
 - 启动时 GET `/ip/route?comment=<标记>&.proplist=...` 接管已有自有路由；每轮只刷新这一小集合，不拉全表。
 - 新增前只按 `dst-address=D/32` 查同前缀路由：
   - 已有有效自有路由：不重复添加；
-  - 已有未标记静态路由且网关已指向 F：视为满足，不再添加（保守计入 `extra_on_f` 和 `C_F_est`，但**永不删改它**）；
+- 已有未标记静态路由且网关已指向 F：视为满足，不再添加（记录在 `extra_on_f`，其流量已计入 F 占用槽估算，但**永不删改它**）；
   - 存在动态路由、其他网关或无标记冲突：跳过并告警，不改动。
 - 带标记但网关不符、disabled、非 main、重复等异常只告警，不修改。
 - 删除只用查询到的 `.id` 且只删已验证的自有路由；删除失败下轮重试，不算成功。
@@ -111,6 +125,8 @@ sudo journalctl -u rosflowd -f
 
 控制台包含：快线估算并发 C_F_est 对目标/硬保护进度、当前 cutoff 与 PID 明细、托管路由与同步计数、遥测健康与诊断、并发走势图、默认路由审计、目标 IP 效率排行（搜索/筛选/排序/分页）及明暗主题。
 
+诊断卡还显示 `telemetry.slots` 的原始占用槽、保护估算、安全系数与 TCP established / closing / handshake-only、UDP/ICMP/其他分解；`ips[].active_connections` 列明确为短时活跃流估算。
+
 页面使用 `EventSource('/events')` 接收 **Server-Sent Events**：连接建立即收到一份当前快照，之后每次状态更新推送 `event: status` + 单行 JSON `data`，服务端每 15s 发 keepalive 注释。断线由浏览器自动重连；不支持 EventSource 时自动降级为 5s 轮询 `/status`。“立即刷新”按钮按需拉取当前 JSON。
 
 ```bash
@@ -121,7 +137,7 @@ curl -s -i http://127.0.0.1:9090/healthz
 
 关键字段：
 
-- `telemetry.healthy/reasons/diagnostics`：最近流记录、序列缺口、重复/乱序/缺时间戳计数；
+- `telemetry.healthy/reasons/diagnostics`：最近流记录、序列缺口、重复/乱序/缺时间戳/无效 F 槽记录计数；`telemetry.slots`：F 占用槽估算（`configured/raw_total/guarded/safety_factor/fast_interface_id` 及按驻留类别拆分）；
 - `ips[]`：每 IP 的 `window_bytes`、`throughput_bps`、`connection_seconds`、`active_connections`、`efficiency_bytes_per_conn_sec`、`eligible`、是否 `owned`/`extra_on_f`、promote/evict 连续计数、是否待淘汰。`eligible` 是滚动窗口内样本合格（含已完成突发）；`active_connections` 是控制时刻的活跃外推，两者独立；
 - `pid`：`c_f_est`、目标/硬保护值、误差、积分/微分、`u`、`cutoff_bytes_per_conn_sec`、是否紧急；
 - `routes`：标记安装数、有效托管数、`extra_on_f`、异常、待增删、默认路由审计、累计计数与最后错误；
@@ -138,6 +154,7 @@ curl -s -i http://127.0.0.1:9090/healthz
 3. 在流量较少的时段下载一个大文件后关闭连接，等 `active_connections` 回落为 0，确认 `eligible` 仍为 true 且窗口内 `efficiency` 保持；下个控制周期该目标应能进入 `pending_add`/新增路由，而不是因“当前不活跃”被丢弃。
 4. 校验 `/healthz`、不可恢复的丢包/序列缺口会标 `telemetry.healthy=false` 并冻结决策；恢复一个完整窗口后才重新健康。RouterOS UDP 包偶有乱序，小幅乱序在重组宽限内不会冻结遥测。
 5. 备份路由器配置/路由表，人工核对默认路由、自有 comment 与冲突。
+    **并确定 F 的 IPFIX 接口索引**：`telemetry.fast_interface_id` 必须指向 `fast_gateway` 的 ifIndex。先在 dry-run 用已知实际占用做一次性对照（`slots.raw_total` 应覆盖原有 F 流量且不至少算一个数量级），再开启写入。升级 RouterOS/重建接口后复核。
 6. 将 `dry_run` 改为 `false`，建议先用很小 `max_routes`（如 100）、保守 `target_connections`、低负载测试路由新增/删除和 NAT 回程正常，再逐步放开；观察 RouterOS CPU、路由写入速度、F 的并发连接是否稳定接近目标而非越过 3000。
 7. 要停止时直接 systemctl stop：进程不会删路由；需要清理时人工删除带专属 comment 的自有路由（或等以后手工维护，不会自动过期）。
 
@@ -173,6 +190,13 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 | `min_connection_seconds` | 0 | 最小连接槽秒样本门槛；默认不按持续时间淘汰，短突发也计入样本。需要压掉极短噪声时可调高 |
 | `expected_flow_active_timeout` | `15s` | 必须与 RouterOS active-flow-timeout 一致；用于活跃连接外推与冻结提示 |
 | `expected_flow_inactive_timeout` | `10s` | 与 RouterOS inactive-flow-timeout 一致；用于流状态保留 |
+| `fast_interface_id` | 0（示例占位）；live 必填 | F 的 RouterOS IPFIX 接口索引；测试机 pppoe-out1=16。0 在 `dry_run=false` 时校验失败 |
+| `slot_udp_hold` | 1m | UDP 静默后估计仍在 conntrack 占槽的时间 |
+| `slot_tcp_established_hold` | 24h | 未见 FIN/RST 的 TCP established 驻留估算；应与 RouterOS tcp-established-timeout 校准 |
+| `slot_tcp_closing_hold` | 1m | 已观察到 FIN/RST 的 TCP 释放宽限 |
+| `slot_tcp_handshake_hold` | 15s | 仅见 SYN/SYNACK、无法确认 established 的短驻留，防累积误计 24h |
+| `slot_icmp_hold` / `slot_other_hold` | 30s / 5m | ICMP 与其他协议占槽保留估算 |
+| `slot_safety_factor` | 1.25 | raw 槽估算 → PID `C_F_est = ceil(raw × factor)` 的保护系数，范围 1..10 |
 
 ### control
 
@@ -200,7 +224,7 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 
 ## 7. 明确限制（不要误当成硬保证）
 
-- **Traffic Flow 是估算，不是 conntrack 精确表**：流记录要等超时/再次上报才到；短连接可能延迟才见到，活跃连接数有外推误差；UDP 丢包会少计。`C_F_est` 不是 RouterOS 内核精确 3000 计数，目标/硬保护值是软控制，不能阻止单个 IP 在采样间隔内突发数千连接。v0.2.4 起已完成短突发可以入选路由，但 `active_connections`/`C_F_est` 仍是 tick 时刻估算：极短连接的峰值并发可能落在两个 tick 之间，不能把软保护当作瞬时硬限流。
+- **Traffic Flow 是估算，不是 conntrack 精确表**：流记录要等超时/再次上报才到；短连接可能延迟才见到，活跃连接数有外推误差；UDP 丢包会少计。v0.2.4 起已完成短突发可以入选路由。`active_connections` 只是短时活跃流；v0.2.5 起 PID 的 `C_F_est` 改用双边流量 + 传输层驻留模型的**保护估算**，包含原有 F 流量和空闲 conntrack 槽，仍不是内核精确 3000 计数。hold/安全系数需按 RouterOS timeout 校准；NAT 端口重映射会造成保守高估，静默无报文的长连接可能低估。目标/硬保护是软控制，不能阻止单个 IP 在采样间隔内突发数千连接，也不能替代 RouterOS 自身限制。
 - **可见性**：Traffic Flow 只统计经 RouterOS CPU 的流量；硬件卸载/部分 FastTrack 流量可能看不到。必须用已知下载核对；若关键流量被卸载，本程序统计不到。
 - **方向与字段**：假定导出方向为远端 D → 本侧的回复流，源地址 D 为被统计目的 IP；模板必须含可用的流起止时间戳。RouterOS 7.23.5 的实测模板使用 sysUptime + systemInitTimeMilliseconds，已由解码器支持；其它 RouterOS 版本、不同模板或 NAT 配置仍需先 dry-run 核对，不匹配时不应启用写入。
 - **时钟**：回填与活跃外推使用流时间戳，路由器与 Linux 应 NTP 同步；时钟偏差会扭曲窗口。
@@ -208,7 +232,7 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 - **路由切换中断**：新增/撤销 /32 路由可能影响已建立连接；不提供无缝迁移。紧急撤离也会断流。
 - **仅 IPv4**：IPv6 流不参与。
 - **低配/内存**：几万条静态路由需要足够 RAM/FIB；虽有 512MB 可用通常可行，但路由批量导入/回收与 RouterOS CPU 需真实硬件测量。本程序只把历史池限制在 `max_routes`，不承诺任意硬件无感。
-- **真机验证范围**：v0.2.3 在 RouterOS 7.23.5 测试环境验证了模板/时间戳解码、UDP 乱序容忍、`.proplist`/comment 过滤、隔离 comment 与 TEST-NET 合成流的 REST 增删；v0.2.4 在测试路由器上以真实 Traffic Flow、`dry_run=false` 实测了高 CE 目标经 static `/32 -> pppoe-out1`（distance 10）分流及 PID/路由反馈。实际效果取决于流量分布与参数标定；生产启用前仍应备份并先小规模观察，不能把测试环境结果当作所有网络上的容量保证。
+- **真机验证范围**：v0.2.3 验证模板/时间戳、UDP 乱序、过滤与隔离 TEST-NET 路由增删；v0.2.4 以真实 Traffic Flow、`dry_run=false` 实测高 CE 目标经 `/32 -> pppoe-out1`（distance 10）分流。v0.2.5 针对实机暴露的并发低估，用**一次性授权 conntrack 快照仅做校准对照**（程序运行时仍完全被动、不读连接表）：Ether2/PPPoE 已按 `connection-mark` 分开；测试时 F 真实约占 250 条，新模型 `guarded=352`（raw 281，较真实高约44%）为保守上界；把 `target_connections` 临时设为200后 PID 抬高 cutoff 并停止新增路由。实际效果与误差随流量/超时配置变化；生产启用前必须备份、dry-run 对照并留安全余量。
 
 ## 8. 构建与测试
 
@@ -216,25 +240,26 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 gofmt -w cmd internal
 go test ./... -count=1
 go vet ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.2.4" -o rosflowd-linux-amd64 ./cmd/rosflowd
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.2.4" -o rosflowd-linux-arm64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.2.5" -o rosflowd-linux-amd64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.2.5" -o rosflowd-linux-arm64 ./cmd/rosflowd
 ```
 
 测试覆盖：配置校验；IPFIX 模板/时间戳/序列；流区间字节/连接槽秒/重复报告去重/失序/缺口冻结/窗口滑动；已完成短突发（含亚秒流）在活跃外推归零后仍合格并可被提升；PID 符号、死区、抗饱和、斜率限制、冻结恢复；连续确认/滞回/最短驻留/容量只驱逐空闲/紧急撤离；自有 comment 与冲突保护、REST 过滤和限速；假 RouterOS REST 与真实 UDP IPFIX 的端到端测试。
+测试覆盖补充：IPFIX 接口/控制位解码；双向 F conversation 合并；established/closing/handshake-only/UDP 驻留边界；安全系数取整与非 F 流量排除；无效槽时间戳冻结；总 F guard 替代仅 owned active 估算并触发紧急保护。
 
 ## 9. CI 与自动发布
 
 `.github/workflows/ci.yml`：
 
 - 推送到 `main`、Pull Request 或手动触发时：检查 `gofmt`、`go vet ./...`、`go test ./... -count=1`，并交叉编译 linux/amd64、linux/arm64 做构建冒烟。
-- 推送形如 `v0.2.4` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
+- 推送形如 `v0.2.5` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
 
 ```bash
-git tag -a v0.2.4 -m "rosflowd v0.2.4"
-git push origin v0.2.4
+git tag -a v0.2.5 -m "rosflowd v0.2.5"
+git push origin v0.2.5
 ```
 
-本地 `make dist VERSION=0.2.4` 与 CI 使用相同构建方式；Release 的版本号来自 tag（去掉前缀 `v`），会覆盖 `cmd/rosflowd/main.go` 里的默认版本。
+本地 `make dist VERSION=0.2.5` 与 CI 使用相同构建方式；Release 的版本号来自 tag（去掉前缀 `v`），会覆盖 `cmd/rosflowd/main.go` 里的默认版本。
 
 ## 10. 文件
 

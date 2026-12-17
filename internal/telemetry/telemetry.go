@@ -22,6 +22,17 @@ type Config struct {
 	MinConnectionSeconds float64
 	CandidatePrefixes    []netip.Prefix
 	ExcludePrefixes      []netip.Prefix
+	// Passive fast-WAN conntrack-slot estimator. FastInterfaceID is the
+	// RouterOS interface index carried in IPFIX fields 10/14. Zero disables
+	// the estimator; daemon live mode requires it.
+	FastInterfaceID        uint32
+	SlotUDPHold            time.Duration
+	SlotTCPEstablishedHold time.Duration
+	SlotTCPClosingHold     time.Duration
+	SlotTCPHandshakeHold   time.Duration
+	SlotICMPHold           time.Duration
+	SlotOtherHold          time.Duration
+	SlotSafetyFactor       float64
 }
 
 type IPStats struct {
@@ -34,17 +45,19 @@ type IPStats struct {
 }
 
 type Diagnostics struct {
-	DataRecords        uint64 `json:"data_records"`
-	IPv4Records        uint64 `json:"ipv4_records"`
-	CandidateRecords   uint64 `json:"candidate_records"`
-	AcceptedReports    uint64 `json:"accepted_reports"`
-	DuplicateReports   uint64 `json:"duplicate_reports"`
-	OutOfOrderReports  uint64 `json:"out_of_order_reports"`
-	RejectedTimestamps uint64 `json:"rejected_timestamp_records"`
-	SequenceGaps       uint64 `json:"sequence_gaps"`
-	DuplicateMessages  uint64 `json:"duplicate_messages"`
-	DecodeErrors       uint64 `json:"decode_errors"`
-	LastSequenceGap    string `json:"last_sequence_gap,omitempty"`
+	DataRecords         uint64 `json:"data_records"`
+	IPv4Records         uint64 `json:"ipv4_records"`
+	CandidateRecords    uint64 `json:"candidate_records"`
+	AcceptedReports     uint64 `json:"accepted_reports"`
+	DuplicateReports    uint64 `json:"duplicate_reports"`
+	OutOfOrderReports   uint64 `json:"out_of_order_reports"`
+	RejectedTimestamps  uint64 `json:"rejected_timestamp_records"`
+	SequenceGaps        uint64 `json:"sequence_gaps"`
+	DuplicateMessages   uint64 `json:"duplicate_messages"`
+	DecodeErrors        uint64 `json:"decode_errors"`
+	FSlotRecords        uint64 `json:"f_slot_records"`
+	RejectedSlotRecords uint64 `json:"rejected_slot_records"`
+	LastSequenceGap     string `json:"last_sequence_gap,omitempty"`
 }
 
 type Snapshot struct {
@@ -55,6 +68,7 @@ type Snapshot struct {
 	Stats        map[netip.Addr]IPStats `json:"-"`
 	Diagnostics  Diagnostics            `json:"diagnostics"`
 	ActiveFlows  int                    `json:"active_flows"`
+	Slots        SlotStats              `json:"slots"`
 }
 
 type bucket struct {
@@ -97,6 +111,7 @@ type Telemetry struct {
 	cfg             Config
 	buckets         map[int64]*bucket
 	flows           map[flowKey]*flowState
+	slots           map[slotKey]*slotEntry
 	seqs            map[seqKey]*seqState
 	lastRecordAt    time.Time
 	incompleteUntil time.Time
@@ -129,6 +144,7 @@ func New(cfg Config, started time.Time) (*Telemetry, error) {
 	return &Telemetry{
 		cfg: cfg, buckets: make(map[int64]*bucket), flows: make(map[flowKey]*flowState),
 		seqs: make(map[seqKey]*seqState), startedAt: started,
+		slots: make(map[slotKey]*slotEntry),
 	}, nil
 }
 
@@ -200,6 +216,7 @@ func (t *Telemetry) ObserveMessage(exporter string, msg netflow.Message, now tim
 	}
 	t.diag.IPv4Records += uint64(len(msg.Records))
 	for _, rec := range msg.Records {
+		t.observeSlotRecordLocked(exporter, rec, now)
 		t.observeRecordLocked(exporter, rec, now)
 	}
 }
@@ -520,6 +537,6 @@ func (t *Telemetry) Snapshot(now time.Time) Snapshot {
 	return Snapshot{
 		At: now, Healthy: len(reasons) == 0, Reasons: reasons,
 		LastRecordAt: t.lastRecordAt, Stats: stats, Diagnostics: t.diag,
-		ActiveFlows: activeFlows,
+		ActiveFlows: activeFlows, Slots: t.slotStatsLocked(now),
 	}
 }
