@@ -14,6 +14,11 @@
     timer: null,
     interval: 3000,
     loading: false,
+    total: 0,
+    totalIPs: 0,
+    totalPages: 1,
+    ipsSeq: 0,
+    searchTimer: null,
     history: []
   };
   var CHART_POINTS = 240;
@@ -178,8 +183,7 @@
     renderRouteDetails(routes, rt);
     renderTelemetryDetails(tel, diag, rt);
 
-    state.ips = Array.isArray(s.ips) ? s.ips : [];
-    renderTable();
+    refreshIPs();
     state.history.push({ t: Date.now(), cf: cf, target: target, hard: hard });
     if (state.history.length > CHART_POINTS) state.history.shift();
     drawChart();
@@ -313,25 +317,14 @@
   function renderTable() {
     var tbody = $('ipTableBody');
     if (!tbody) return;
-    var search = state.search.trim();
-    var filtered = state.ips.filter(function (r) {
-      if (!matchesFilter(r)) return false;
-      if (search && String(r.ip || '').indexOf(search) === -1) return false;
-      return true;
-    });
-    filtered.sort(compareRows);
-    var totalPages = Math.max(1, Math.ceil(filtered.length / state.pageSize));
-    if (state.page > totalPages) state.page = totalPages;
-    if (state.page < 1) state.page = 1;
-    var start = (state.page - 1) * state.pageSize;
-    var pageRows = filtered.slice(start, start + state.pageSize);
+    var rows = Array.isArray(state.ips) ? state.ips : [];
     tbody.textContent = '';
-    if (!pageRows.length) {
+    if (!rows.length) {
       var tr = document.createElement('tr');
-      var td = make('td', 'empty-cell', state.ips.length ? '没有符合当前搜索 / 筛选条件的目标 IP。' : '还没有可统计的目标 IP。请确认 RouterOS Traffic Flow 已指向本机 UDP 2055，导出模板含必要字段，且已有经过 WAN 的流量。');
+      var td = make('td', 'empty-cell', state.totalIPs ? '没有符合当前搜索 / 筛选条件的目标 IP。' : '还没有可统计的目标 IP。请确认 RouterOS Traffic Flow 已指向本机 UDP 2055，导出模板含必要字段，且已有经过 WAN 的流量。');
       td.colSpan = 7; tr.appendChild(td); tbody.appendChild(tr);
     } else {
-      pageRows.forEach(function (r) {
+      rows.forEach(function (r) {
         var tr = document.createElement('tr');
         tr.appendChild(make('td', 'ip-cell', r.ip || '—'));
         tr.appendChild(make('td', 'num', fmtBytes(r.window_bytes, 2)));
@@ -346,15 +339,20 @@
         tbody.appendChild(tr);
       });
     }
-    var end = filtered.length ? start + pageRows.length : 0;
-    var summary = filtered.length === state.ips.length
-      ? '共 ' + state.ips.length + ' 个目标'
-      : '筛选出 ' + filtered.length + ' / ' + state.ips.length + ' 个目标';
-    if (filtered.length) summary += '，显示第 ' + (start + 1) + '–' + end + ' 条';
+    var total = state.total || 0;
+    var totalIPs = state.totalIPs || 0;
+    var page = state.page || 1;
+    var totalPages = state.totalPages || 1;
+    var start = total ? (page - 1) * state.pageSize + 1 : 0;
+    var end = start + rows.length - 1;
+    var summary = '共 ' + totalIPs + ' 个目标';
+    if (total !== totalIPs) summary = '筛选出 ' + total + ' / ' + totalIPs + ' 个目标';
+    if (total) summary += '，显示第 ' + start + '–' + end + ' 条';
+    summary += '（服务端分页）';
     setText('tableSummary', summary);
-    setText('pageInfo', '第 ' + state.page + ' / ' + totalPages + ' 页');
-    $('prevPage').disabled = state.page <= 1;
-    $('nextPage').disabled = state.page >= totalPages;
+    setText('pageInfo', '第 ' + page + ' / ' + totalPages + ' 页');
+    $('prevPage').disabled = page <= 1;
+    $('nextPage').disabled = page >= totalPages;
     document.querySelectorAll('.sort-btn').forEach(function (btn) {
       var active = btn.getAttribute('data-sort') === state.sortKey;
       btn.setAttribute('data-active', active ? 'true' : 'false');
@@ -363,6 +361,34 @@
     });
   }
 
+  // Summary arrives over SSE; IP rows are fetched separately for only the
+  // visible page. This keeps each push tiny even with tens of thousands of IPs.
+  function refreshIPs() {
+    var seq = ++state.ipsSeq;
+    var params = new URLSearchParams();
+    params.set('page', String(state.page));
+    params.set('page_size', String(state.pageSize));
+    params.set('sort', state.sortKey);
+    params.set('order', state.sortDir);
+    params.set('filter', state.filter);
+    params.set('search', state.search);
+    fetch('/ips?' + params.toString(), { cache: 'no-store' })
+      .then(function (res) { if (!res.ok) throw new Error('HTTP ' + res.status); return res.json(); })
+      .then(function (payload) {
+        if (seq !== state.ipsSeq) return;
+        state.ips = Array.isArray(payload.items) ? payload.items : [];
+        state.total = num(payload.total);
+        state.totalIPs = num(payload.total_ips);
+        state.totalPages = Math.max(1, num(payload.total_pages));
+        state.page = Math.max(1, num(payload.page));
+        renderTable();
+      })
+      .catch(function (err) { if (seq === state.ipsSeq) setText('tableSummary', 'IP 明细分页加载失败：' + ((err && err.message) ? err.message : String(err))); });
+  }
+  function queueIPRefresh(delay) {
+    if (state.searchTimer) clearTimeout(state.searchTimer);
+    state.searchTimer = setTimeout(function () { state.searchTimer = null; refreshIPs(); }, delay);
+  }
   function drawChart() {
     var canvas = $('connChart');
     if (!canvas) return;
@@ -536,18 +562,18 @@
         var key = btn.getAttribute('data-sort');
         if (state.sortKey === key) state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
         else { state.sortKey = key; state.sortDir = key === 'ip' ? 'asc' : 'desc'; }
-        state.page = 1; renderTable();
+        state.page = 1; refreshIPs();
       });
     });
-    $('ipSearch').addEventListener('input', function (e) { state.search = e.target.value || ''; state.page = 1; renderTable(); });
-    $('ipFilter').addEventListener('change', function (e) { state.filter = e.target.value || 'all'; state.page = 1; renderTable(); });
-    $('pageSize').addEventListener('change', function (e) { state.pageSize = Number(e.target.value) || 50; state.page = 1; renderTable(); });
+    $('ipSearch').addEventListener('input', function (e) { state.search = e.target.value || ''; state.page = 1; queueIPRefresh(160); });
+    $('ipFilter').addEventListener('change', function (e) { state.filter = e.target.value || 'all'; state.page = 1; refreshIPs(); });
+    $('pageSize').addEventListener('change', function (e) { state.pageSize = Number(e.target.value) || 50; state.page = 1; refreshIPs(); });
     $('clearFilters').addEventListener('click', function () {
       state.search = ''; state.filter = 'all'; state.page = 1; state.sortKey = 'efficiency_bytes_per_conn_sec'; state.sortDir = 'desc';
-      $('ipSearch').value = ''; $('ipFilter').value = 'all'; renderTable();
+      $('ipSearch').value = ''; $('ipFilter').value = 'all'; refreshIPs();
     });
-    $('prevPage').addEventListener('click', function () { if (state.page > 1) { state.page--; renderTable(); } });
-    $('nextPage').addEventListener('click', function () { state.page++; renderTable(); });
+    $('prevPage').addEventListener('click', function () { if (state.page > 1) { state.page--; refreshIPs(); } });
+    $('nextPage').addEventListener('click', function () { if (state.page < state.totalPages) { state.page++; refreshIPs(); } });
     var resizeRaf = null;
     window.addEventListener('resize', function () {
       if (resizeRaf) cancelAnimationFrame(resizeRaf);

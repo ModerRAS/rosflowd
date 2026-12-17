@@ -55,7 +55,7 @@ v0.2.5 起只使用被动 IPFIX，不查询连接表：
 - `slot_configured=false` 时 `C_F_est` 回退旧估算仅供 dry-run 诊断；**`dry_run=false` 且 `fast_interface_id=0` 会被配置校验拒绝**，避免再次按低估的并发放量。
 - 这是面向容量保护的有界启发式估算，**不是 conntrack 精确计数或硬件级上限**：有效驻留是实机统计窗口，不等同 RouterOS 单个连接的 OS timeout；依赖模板导出接口/控制位。NAT 端口重映射可能使双向无法合并而偏保守；完全静默超过有效驻留的连接可能被低估，瞬时新建突发也看不到。先用 `dry_run=true` 对比 `/status.telemetry.slots` 与实际占用并留足余量；修 RouterOS timeout、NAT/接口索引后必须重新校准。
 
-本次测试机：v0.2.5 排查期间曾临时把 `target_connections` 降到 200，确认无偏模型下 PID 能收紧并停止新增；随后已恢复默认 **2200**。当前 `hard_limit_ests=2700`、`dry_run=false`、`max_routes=50000`，运行 v0.2.6 有界驻留 + 1.5 安全系数；目标/硬保护仍是软控制，不等于3000硬件保证。
+本次测试机：v0.2.5 排查期间曾临时把 `target_connections` 降到 200，确认无偏模型下 PID 能收紧并停止新增；随后已恢复默认 **2200**。当前 `hard_limit_ests=2700`、`dry_run=false`、`max_routes=50000`，v0.2.7 部署继续沿用 v0.2.6 的有界驻留 + 1.5 安全系数；目标/硬保护仍是软控制，不等于3000硬件保证。
 
 ## 3. 路由所有权与安全性
 
@@ -120,30 +120,40 @@ sudo journalctl -u rosflowd -f
 - `telemetry.candidate_cidrs`（默认 `0.0.0.0/0` 并排除非公网段；只统计源地址为候选目的 IP 的下载方向流）；
 - 其他阈值按流量规模校准。
 
-### Web 控制台（内嵌 SSE 实时推送）
+### Web 控制台（紧凑 SSE 摘要 + 服务端分页）
 
 浏览器打开 `http://<服务器>:<status_listen 端口>/`（示例默认 `http://127.0.0.1:9090/`；对外监听请在配置中改 `status_listen` 并用防火墙限制来源）。页面资源全部内嵌在单二进制里，无 CDN、无外部依赖，带同源 CSP。
 
 控制台包含：快线估算并发 C_F_est 对目标/硬保护进度、当前 cutoff 与 PID 明细、托管路由与同步计数、遥测健康与诊断、并发走势图、默认路由审计、目标 IP 效率排行（搜索/筛选/排序/分页）及明暗主题。
 
-诊断卡还显示 `telemetry.slots` 的原始占用槽、保护估算、安全系数与 TCP established / closing / handshake-only、UDP/ICMP/其他分解；`ips[].active_connections` 列明确为短时活跃流估算。
+`/status` 与 SSE 只传**紧凑摘要**（KPI、PID、遥测槽、路由同步计数；不包含逐 IP 明细），即使目标池增长到数万 IP，推送仍是 KB 级。目标表改为独立的服务端筛选、排序、分页接口 `/ips`，浏览器一次只取当前页，不再在本地加载或排序完整列表。v0.2.7 前的 `/status` / SSE 每次推送完整 `ips[]`，目标池大时单帧可达数十 MB，会拖死浏览器；升级后诊断脚本若确实需要旧载荷可用 `/status?full=1`（明确 opt-in，勿用于轮询或 SSE）。
 
-页面使用 `EventSource('/events')` 接收 **Server-Sent Events**：连接建立即收到一份当前快照，之后每次状态更新推送 `event: status` + 单行 JSON `data`，服务端每 15s 发 keepalive 注释。断线由浏览器自动重连；不支持 EventSource 时自动降级为 5s 轮询 `/status`。“立即刷新”按钮按需拉取当前 JSON。
+页面使用 `EventSource('/events')` 接收 **Server-Sent Events**：连接建立即收到一份当前摘要，之后每次状态更新推送 `event: status` + 单行 JSON `data`，服务端每 15s 发 keepalive 注释。断线由浏览器自动重连；不支持 EventSource 时自动降级为 5s 轮询 `/status`。收到摘要后页面按当前排序/筛选/页码请求一页 `/ips`；“立即刷新”按钮按需拉取 `/status` 与当前页，不拉全量。
 
 ```bash
-curl -N http://127.0.0.1:9090/events     # SSE 流
+curl -N http://127.0.0.1:9090/events     # SSE 流（紧凑摘要）
 curl -s http://127.0.0.1:9090/status | python3 -m json.tool | less
+curl -s 'http://127.0.0.1:9090/ips?page=1&page_size=50&sort=efficiency_bytes_per_conn_sec&order=desc&filter=all' | python3 -m json.tool | less
 curl -s -i http://127.0.0.1:9090/healthz
 ```
+
+`GET /ips` 查询参数（仅 GET；错误枚举规范回默认值，分页 clamp 到有效范围）：
+
+- `page` 默认 1；`page_size` 默认 50、范围 1–200；`page` 超过末页时返回末页并在响应 `page` 标实际页。
+- `filter=all|managed|eligible|active|pending|unmanaged`（默认 `all`）；`managed` 为托管或 owned，`unmanaged` 为两者皆非，`active` 为 `active_connections > 0`。
+- `search=<IP 子串>`；`sort=ip|window_bytes|throughput_bps|efficiency_bytes_per_conn_sec|active_connections|connection_seconds|status|last_active_at`（默认 `efficiency_bytes_per_conn_sec`）；`order=asc|desc`（默认数值倒序、`ip` 正序）。status 优先级：pending(0) < 未入选(1) < 活跃外推(2) < eligible(3) < extra/owned(4) < managed(5)；并列按 IP 地址排序。
+- 响应 `{items,total,total_ips,page,page_size,total_pages,sort,order,filter,search}`。`total` 是当前筛选/搜索后的行数，`total_ips` 是全部目标数；无匹配时 `items` 为 `[]`，`total_pages` 至少 1。只复制并序列化当前页。
+- `GET /status` 默认省略 `ips` 字段；`GET /status?full=1` 保留完整旧载荷供一次性诊断。`/events` 初始帧与后续更新始终只含紧凑摘要。
 
 关键字段：
 
 - `telemetry.healthy/reasons/diagnostics`：最近流记录、序列缺口、重复/乱序/缺时间戳/无效 F 槽记录计数；`telemetry.slots`：F 占用槽估算（`configured/raw_total/guarded/safety_factor/fast_interface_id` 及按驻留类别拆分）；
-- `ips[]`：每 IP 的 `window_bytes`、`throughput_bps`、`connection_seconds`、`active_connections`、`efficiency_bytes_per_conn_sec`、`eligible`、是否 `owned`/`extra_on_f`、promote/evict 连续计数、是否待淘汰。`eligible` 是滚动窗口内样本合格（含已完成突发）；`active_connections` 是控制时刻的活跃外推，两者独立；
+- `ips[]`（`/status?full=1` 的完整列表或 `/ips` 的 `items[]`）：每 IP 的 `window_bytes`、`throughput_bps`、`connection_seconds`、`active_connections`、`efficiency_bytes_per_conn_sec`、`eligible`、是否 `owned`/`extra_on_f`、promote/evict 连续计数、是否待淘汰。`eligible` 是滚动窗口内样本合格（含已完成突发）；`active_connections` 是控制时刻的活跃外推，两者独立；
 - `pid`：`c_f_est`、目标/硬保护值、误差、积分/微分、`u`、`cutoff_bytes_per_conn_sec`、是否紧急；
 - `routes`：标记安装数、有效托管数、`extra_on_f`、异常、待增删、默认路由审计、累计计数与最后错误；
 - `warming_up`：启动 warmup 内不评估控制。
 
+诊断卡还显示 `telemetry.slots` 的原始占用槽、保护估算、安全系数与 TCP established / closing / handshake-only、UDP/ICMP/其他分解；`/ips` 的 `active_connections` 列明确为短时活跃流估算。
 ### 日志
 
 默认 `log_level=info` 输出到 stderr（systemd 下用 `journalctl -u rosflowd -f` 查看）。启动会打印版本、router、listen、mode、fast_gateway、route_distance/comment、周期/窗口等；收到首个导出及首批数据、遥测健康/降级/恢复、每个控制周期的 `c_f_est/target/hard/cutoff/u/candidate_ips/eligible_ips/pending_add/pending_remove`、路由新增/移除、冲突、限流失败、紧急撤离都会记录。`debug` 可加更细诊断；密码不会写入日志或 `/status`。
@@ -241,8 +251,8 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 gofmt -w cmd internal
 go test ./... -count=1
 go vet ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.2.6" -o rosflowd-linux-amd64 ./cmd/rosflowd
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.2.6" -o rosflowd-linux-arm64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.2.7" -o rosflowd-linux-amd64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.2.7" -o rosflowd-linux-arm64 ./cmd/rosflowd
 ```
 
 测试覆盖：配置校验；IPFIX 模板/时间戳/序列；流区间字节/连接槽秒/重复报告去重/失序/缺口冻结/窗口滑动；已完成短突发（含亚秒流）在活跃外推归零后仍合格并可被提升；PID 符号、死区、抗饱和、斜率限制、冻结恢复；连续确认/滞回/最短驻留/容量只驱逐空闲/紧急撤离；自有 comment 与冲突保护、REST 过滤和限速；假 RouterOS REST 与真实 UDP IPFIX 的端到端测试。
@@ -253,14 +263,14 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main
 `.github/workflows/ci.yml`：
 
 - 推送到 `main`、Pull Request 或手动触发时：检查 `gofmt`、`go vet ./...`、`go test ./... -count=1`，并交叉编译 linux/amd64、linux/arm64 做构建冒烟。
-- 推送形如 `v0.2.6` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
+- 推送形如 `v0.2.7` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
 
 ```bash
-git tag -a v0.2.6 -m "rosflowd v0.2.6"
-git push origin v0.2.6
+git tag -a v0.2.7 -m "rosflowd v0.2.7"
+git push origin v0.2.7
 ```
 
-本地 `make dist VERSION=0.2.6` 与 CI 使用相同构建方式；Release 的版本号来自 tag（去掉前缀 `v`），会覆盖 `cmd/rosflowd/main.go` 里的默认版本。
+本地 `make dist VERSION=0.2.7` 与 CI 使用相同构建方式；Release 的版本号来自 tag（去掉前缀 `v`），会覆盖 `cmd/rosflowd/main.go` 里的默认版本。
 
 ## 10. 文件
 
