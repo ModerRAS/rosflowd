@@ -86,7 +86,7 @@ func run() int {
 	}
 	routeMgr, err := routes.New(routes.Options{
 		Client: client, Comment: cfg.Control.RouteComment, FastGateway: cfg.Control.FastGateway,
-		MaxOpsPerSec: cfg.Control.MaxRouteOpsPerSec,
+		RouteDistance: cfg.Control.RouteDistance, MaxOpsPerSec: cfg.Control.MaxRouteOpsPerSec,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rosflowd:", err)

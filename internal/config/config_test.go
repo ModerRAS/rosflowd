@@ -67,6 +67,8 @@ func TestValidationRejectsBadValues(t *testing.T) {
 		{"hard above 3000", func(c *Config) { c.Control.HardLimitEsts = 3001 }, "hard_limit_ests"},
 		{"empty gateway", func(c *Config) { c.Control.FastGateway = " " }, "fast_gateway"},
 		{"long comment", func(c *Config) { c.Control.RouteComment = strings.Repeat("x", 201) }, "route_comment"},
+		{"route distance zero", func(c *Config) { c.Control.RouteDistance = 0 }, "route_distance"},
+		{"route distance high", func(c *Config) { c.Control.RouteDistance = 256 }, "route_distance"},
 		{"max routes high", func(c *Config) { c.Control.MaxRoutes = 100001 }, "max_routes"},
 		{"keep factor zero", func(c *Config) { c.Control.KeepFactor = 0 }, "keep_factor"},
 		{"no adds", func(c *Config) { c.Control.MaxAddsPerCycle = 0 }, "max_adds_per_cycle"},

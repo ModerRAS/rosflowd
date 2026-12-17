@@ -244,7 +244,7 @@ func TestCheckAndAddOutcomesAndPayload(t *testing.T) {
 			}
 			body := f.putBodies[0]
 			if body["dst-address"] != "203.0.113.10/32" || body["gateway"] != "pppoe-outF" ||
-				body["routing-table"] != "main" || body["comment"] != testComment {
+				body["routing-table"] != "main" || body["comment"] != testComment || body["distance"] != "1" {
 				t.Fatalf("bad add payload: %+v", body)
 			}
 			var created *Route

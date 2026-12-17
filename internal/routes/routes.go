@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -62,20 +63,22 @@ type Route struct {
 }
 
 type Options struct {
-	Client       *routeros.Client
-	Comment      string
-	FastGateway  string
-	MaxOpsPerSec float64
-	Now          func() time.Time
-	Sleep        func(context.Context, time.Duration) error
+	Client        *routeros.Client
+	Comment       string
+	FastGateway   string
+	RouteDistance int
+	MaxOpsPerSec  float64
+	Now           func() time.Time
+	Sleep         func(context.Context, time.Duration) error
 }
 
 type Manager struct {
-	client      *routeros.Client
-	comment     string
-	fastGateway string
-	now         func() time.Time
-	sleep       func(context.Context, time.Duration) error
+	client        *routeros.Client
+	comment       string
+	fastGateway   string
+	routeDistance int
+	now           func() time.Time
+	sleep         func(context.Context, time.Duration) error
 
 	mu       sync.Mutex
 	rate     float64
@@ -93,6 +96,12 @@ func New(opts Options) (*Manager, error) {
 	}
 	if opts.MaxOpsPerSec <= 0 {
 		opts.MaxOpsPerSec = 1
+	}
+	if opts.RouteDistance == 0 {
+		opts.RouteDistance = 1
+	}
+	if opts.RouteDistance < 1 || opts.RouteDistance > 255 {
+		return nil, fmt.Errorf("routes: distance must be between 1 and 255")
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
@@ -114,7 +123,7 @@ func New(opts Options) (*Manager, error) {
 		burst = 1
 	}
 	return &Manager{
-		client: opts.Client, comment: opts.Comment, fastGateway: opts.FastGateway,
+		client: opts.Client, comment: opts.Comment, fastGateway: opts.FastGateway, routeDistance: opts.RouteDistance,
 		now: opts.Now, sleep: opts.Sleep, rate: opts.MaxOpsPerSec, burst: burst,
 		tokens: burst, lastFill: opts.Now(),
 	}, nil
@@ -336,6 +345,7 @@ func (m *Manager) CheckAndAdd(ctx context.Context, ip netip.Addr) (AddResult, er
 		"gateway":       m.fastGateway,
 		"routing-table": "main",
 		"comment":       m.comment,
+		"distance":      strconv.Itoa(m.routeDistance),
 	}
 	if err := m.client.Do(ctx, "PUT", "/ip/route", nil, body, nil); err != nil {
 		return AddResult{}, fmt.Errorf("add route: %w", err)

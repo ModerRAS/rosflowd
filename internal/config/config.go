@@ -58,6 +58,7 @@ type ControlConfig struct {
 	EmergencyShed             bool     `json:"emergency_shed"`
 	FastGateway               string   `json:"fast_gateway"`
 	RouteComment              string   `json:"route_comment"`
+	RouteDistance             int      `json:"route_distance"`
 	MaxRoutes                 int      `json:"max_routes"`
 	IdleRetention             Duration `json:"idle_retention"`
 	MinDwell                  Duration `json:"min_dwell"`
@@ -122,6 +123,7 @@ func Default() Config {
 			EmergencyShed:             true,
 			FastGateway:               "",
 			RouteComment:              "rosflowd:elephant:v1",
+			RouteDistance:             1,
 			MaxRoutes:                 50000,
 			IdleRetention:             Duration{24 * time.Hour},
 			MinDwell:                  Duration{5 * time.Minute},
@@ -253,6 +255,9 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(cc.RouteComment) == "" || len(cc.RouteComment) > 200 {
 		add("control.route_comment must be 1..200 bytes")
+	}
+	if cc.RouteDistance < 1 || cc.RouteDistance > 255 {
+		add("control.route_distance must be between 1 and 255")
 	}
 	if cc.MaxRoutes < 1 || cc.MaxRoutes > 100000 {
 		add("control.max_routes must be between 1 and 100000")

@@ -50,6 +50,8 @@ cutoff = base_cutoff_bytes_per_conn_sec * exp(-cutoff_scale * u)
 - `comment` **精确等于** `control.route_comment`（默认 `rosflowd:elephant:v1`）；
 - `gateway` 等于配置的 `control.fast_gateway`。
 
+新增的 /32 路由使用 `control.route_distance`（默认 1，范围 1..255）。distance 只在相同前缀之间比较，托管 /32 应保持 1；不要用大 distance 去压默认路由，/32 的长前缀匹配本来就优先于默认路由。
+
 行为约束：
 
 - 启动时 GET `/ip/route?comment=<标记>&.proplist=...` 接管已有自有路由；每轮只刷新这一小集合，不拉全表。
@@ -167,6 +169,7 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 | `emergency_shed` | true | 达硬保护线时是否撤离活跃自有路由 |
 | `fast_gateway` | 必填（示例 pppoe-outF） | 高带宽 WAN F 网关 IP 或 PPPoE 接口名 |
 | `route_comment` | `rosflowd:elephant:v1` | 专属路由标记，1..200 字节，精确匹配所有权 |
+| `route_distance` | 1 | 新增托管 /32 路由的 RouterOS distance，范围 1..255；保持 1，仅用于同前缀竞争 |
 | `max_routes` | 50000 | 托管路由上限，1..100000；满载只淘汰空闲历史 |
 | `idle_retention` | 24h | 空闲历史路由保留时间 |
 | `min_dwell` | 5m | 新路由最短驻留，之后才可能因低 CE 标待淘汰 |

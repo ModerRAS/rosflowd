@@ -40,6 +40,7 @@
     "emergency_shed": true,
     "fast_gateway": "pppoe-outF",
     "route_comment": "rosflowd:elephant:v1",
+    "route_distance": 1,
     "max_routes": 50000,
     "idle_retention": "24h",
     "min_dwell": "5m",
