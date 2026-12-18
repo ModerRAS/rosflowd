@@ -18,6 +18,7 @@ type SlotStats struct {
 	RawTotal         int     `json:"raw_total"`
 	Guarded          int     `json:"guarded"`
 	SafetyFactor     float64 `json:"safety_factor"`
+	GuardMargin      int     `json:"guard_margin"`
 	UDP              int     `json:"udp"`
 	TCPEstablished   int     `json:"tcp_established"`
 	TCPClosing       int     `json:"tcp_closing"`
@@ -134,7 +135,7 @@ func (t *Telemetry) slotClass(key slotKey, e *slotEntry) (class string, hold tim
 }
 
 func (t *Telemetry) slotStatsLocked(now time.Time) SlotStats {
-	out := SlotStats{Configured: t.cfg.FastInterfaceID != 0, FastInterfaceID: t.cfg.FastInterfaceID, SafetyFactor: t.cfg.SlotSafetyFactor}
+	out := SlotStats{Configured: t.cfg.FastInterfaceID != 0, FastInterfaceID: t.cfg.FastInterfaceID, SafetyFactor: t.cfg.SlotSafetyFactor, GuardMargin: t.cfg.SlotGuardMargin}
 	if !out.Configured {
 		return out
 	}
@@ -160,6 +161,22 @@ func (t *Telemetry) slotStatsLocked(now time.Time) SlotStats {
 			out.Other++
 		}
 	}
-	out.Guarded = int(math.Ceil(float64(out.RawTotal) * t.cfg.SlotSafetyFactor))
+	// Hourly snapshots showed that a proportional-only guard is systematically
+	// low at small raw counts and high at large ones. Capacity is therefore an
+	// affine envelope: a configurable gain plus an additive reserve for unseen
+	// persistent entries and observed-flow noise.
+	out.Guarded = guardSlots(out.RawTotal, t.cfg.SlotSafetyFactor, t.cfg.SlotGuardMargin)
 	return out
+}
+
+// guardSlots is the capacity envelope used by PID. Raw is a passive observed-
+// flow score, not an unbiased occupancy count. The independent 24h audit found
+// a positive affine relation with a substantial reserve rather than a constant
+// ratio, so the guard keeps a configurable gain and adds an absolute reserve.
+// With zero observed flows it must not invent occupancy from the reserve.
+func guardSlots(raw int, gain float64, margin int) int {
+	if raw <= 0 {
+		return 0
+	}
+	return int(math.Ceil(float64(raw)*gain + float64(margin)))
 }

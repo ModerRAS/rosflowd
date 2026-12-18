@@ -62,6 +62,7 @@ type TelemetryConfig struct {
 	SlotICMPHold           Duration `json:"slot_icmp_hold"`
 	SlotOtherHold          Duration `json:"slot_other_hold"`
 	SlotSafetyFactor       float64  `json:"slot_safety_factor"`
+	SlotGuardMargin        int      `json:"slot_guard_margin"`
 }
 
 type ControlConfig struct {
@@ -134,7 +135,10 @@ func Default() Config {
 			SlotTCPHandshakeHold:        Duration{10 * time.Second},
 			SlotICMPHold:                Duration{30 * time.Second},
 			SlotOtherHold:               Duration{5 * time.Minute},
-			SlotSafetyFactor:            1.5,
+			// Calibrated 2026-12-18 against 25 independent hourly snapshots.
+			// guarded = ceil(raw_total * 1.0 + 208); see README slot audit.
+			SlotSafetyFactor: 1.0,
+			SlotGuardMargin:  208,
 		},
 		Control: ControlConfig{
 			Interval:                  Duration{30 * time.Second},
@@ -273,6 +277,9 @@ func (c *Config) Validate() error {
 	}
 	if !finite(t.SlotSafetyFactor) || t.SlotSafetyFactor < 1 || t.SlotSafetyFactor > 10 {
 		add("telemetry.slot_safety_factor must be between 1 and 10")
+	}
+	if t.SlotGuardMargin < 0 || t.SlotGuardMargin > 10000 {
+		add("telemetry.slot_guard_margin must be between 0 and 10000")
 	}
 
 	cc := &c.Control

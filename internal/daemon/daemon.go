@@ -144,6 +144,7 @@ type RuntimeStatus struct {
 	KeepFactor             float64 `json:"keep_factor"`
 	FastInterfaceID        uint32  `json:"fast_interface_id"`
 	SlotSafetyFactor       float64 `json:"slot_safety_factor"`
+	SlotGuardMargin        int     `json:"slot_guard_margin"`
 }
 
 type Daemon struct {
@@ -290,6 +291,7 @@ func (d *Daemon) storeStatus(s Status) {
 		KeepFactor:             d.cfg.Control.KeepFactor,
 		FastInterfaceID:        d.cfg.Telemetry.FastInterfaceID,
 		SlotSafetyFactor:       d.cfg.Telemetry.SlotSafetyFactor,
+		SlotGuardMargin:        d.cfg.Telemetry.SlotGuardMargin,
 	}
 	// Strip monotonic clock reading for stable JSON.
 	s.Time = s.Time.Round(0)

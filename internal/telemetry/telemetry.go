@@ -33,6 +33,7 @@ type Config struct {
 	SlotICMPHold           time.Duration
 	SlotOtherHold          time.Duration
 	SlotSafetyFactor       float64
+	SlotGuardMargin        int
 }
 
 type IPStats struct {

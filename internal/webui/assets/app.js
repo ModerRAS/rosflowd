@@ -258,7 +258,7 @@
     var slots = tel.slots || {};
     setText('diagSlotRaw', slots.configured ? fmtNum(slots.raw_total || 0, 0) : '未配置');
     setText('diagSlotGuard', slots.configured ? fmtNum(slots.guarded || 0, 0) : '未配置');
-    setText('diagSlotFactor', slots.configured ? '×' + fmtNum(slots.safety_factor, 2) + ' / ' + fmtNum(slots.fast_interface_id, 0) : '—');
+    setText('diagSlotFactor', slots.configured ? '×' + fmtNum(slots.safety_factor, 2) + ' +' + fmtNum(slots.guard_margin || 0, 0) + ' / ' + fmtNum(slots.fast_interface_id, 0) : '—');
     setText('diagSlotTCPEst', slots.configured ? fmtNum(slots.tcp_established || 0, 0) : '—');
     setText('diagSlotTCPClose', slots.configured ? fmtNum(slots.tcp_closing || 0, 0) : '—');
     setText('diagSlotTCPSyn', slots.configured ? fmtNum(slots.tcp_handshake_only || 0, 0) : '—');

@@ -19,7 +19,7 @@ import (
 	"rosflowd/internal/telemetry"
 )
 
-var version = "0.2.7"
+var version = "0.2.8"
 
 func main() { os.Exit(run()) }
 
@@ -110,6 +110,7 @@ func run() int {
 		SlotICMPHold:           cfg.Telemetry.SlotICMPHold.Duration,
 		SlotOtherHold:          cfg.Telemetry.SlotOtherHold.Duration,
 		SlotSafetyFactor:       cfg.Telemetry.SlotSafetyFactor,
+		SlotGuardMargin:        cfg.Telemetry.SlotGuardMargin,
 	}, time.Now())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rosflowd:", err)
