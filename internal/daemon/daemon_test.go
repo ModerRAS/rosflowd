@@ -180,7 +180,7 @@ func newHarness(t *testing.T, fake *fakeRM, mutate func(*config.Config)) *harnes
 		FastInterfaceID: cfg.Telemetry.FastInterfaceID, SlotUDPHold: cfg.Telemetry.SlotUDPHold.Duration,
 		SlotTCPEstablishedHold: cfg.Telemetry.SlotTCPEstablishedHold.Duration, SlotTCPClosingHold: cfg.Telemetry.SlotTCPClosingHold.Duration,
 		SlotTCPHandshakeHold: cfg.Telemetry.SlotTCPHandshakeHold.Duration, SlotICMPHold: cfg.Telemetry.SlotICMPHold.Duration,
-		SlotOtherHold: cfg.Telemetry.SlotOtherHold.Duration, SlotSafetyFactor: cfg.Telemetry.SlotSafetyFactor,
+		SlotOtherHold: cfg.Telemetry.SlotOtherHold.Duration, SlotSafetyFactor: cfg.Telemetry.SlotSafetyFactor, SlotGuardMargin: cfg.Telemetry.SlotGuardMargin,
 	}, h.now)
 	if err != nil {
 		t.Fatal(err)

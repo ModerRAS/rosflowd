@@ -38,7 +38,8 @@
     "slot_tcp_handshake_hold": "10s",
     "slot_icmp_hold": "30s",
     "slot_other_hold": "5m",
-    "slot_safety_factor": 1.5,
+    "slot_safety_factor": 1.0,
+    "slot_guard_margin": 208,
     "expected_flow_active_timeout": "15s",
     "expected_flow_inactive_timeout": "10s"
   },

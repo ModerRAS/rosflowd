@@ -35,6 +35,9 @@ func TestDefaultValidConfig(t *testing.T) {
 	if c.Control.RouteDistance != 10 {
 		t.Fatalf("unexpected managed route distance default: %d", c.Control.RouteDistance)
 	}
+	if c.Telemetry.SlotSafetyFactor != 1.0 || c.Telemetry.SlotGuardMargin != 208 {
+		t.Fatalf("unexpected calibrated guard defaults: factor=%v margin=%d", c.Telemetry.SlotSafetyFactor, c.Telemetry.SlotGuardMargin)
+	}
 }
 
 func TestLoadRoundTripAndDefaults(t *testing.T) {
@@ -80,6 +83,8 @@ func TestValidationRejectsBadValues(t *testing.T) {
 		{"missing fast interface", func(c *Config) { c.DryRun = false; c.Telemetry.FastInterfaceID = 0 }, "fast_interface_id"},
 		{"zero slot hold", func(c *Config) { c.Telemetry.SlotUDPHold = Duration{} }, "slot_udp_hold"},
 		{"unsafe slot factor", func(c *Config) { c.Telemetry.SlotSafetyFactor = 0.5 }, "slot_safety_factor"},
+		{"negative guard margin", func(c *Config) { c.Telemetry.SlotGuardMargin = -1 }, "slot_guard_margin"},
+		{"excessive guard margin", func(c *Config) { c.Telemetry.SlotGuardMargin = 10001 }, "slot_guard_margin"},
 		{"bad pid", func(c *Config) { c.PID.KP = -1 }, "pid.kp"},
 		{"bad log level", func(c *Config) { c.LogLevel = "loud" }, "log_level"},
 		{"router path", func(c *Config) { c.Router.URL = "https://router/rest" }, "must not contain a path"},
