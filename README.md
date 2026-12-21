@@ -16,7 +16,7 @@ CE_i = B_i(W) / S_i(W)    单位：bytes / connection-second
 
 `CE_i` 是“每条活跃连接平均贡献多少 bytes/s”。连接很多但流量小的目标 `CE_i` 低，会被过滤在高带宽线之外；少数高吞吐连接的目标 `CE_i` 高，优先走 F。
 
-### 准入效率与历史路由保留（v0.2.9）
+### 准入效率与历史路由保留（v0.2.10）
 
 `CE` 继续用于并发准入和应急减载，但不再单独决定历史路由池淘汰。另按被动 IPFIX 中**已接受流报告的增量下载字节**为每个目标累积信用，并按墙钟时间连续衰减：
 
@@ -27,7 +27,7 @@ CE_i = B_i(W) / S_i(W)    单位：bytes / connection-second
 
 - 信用按增量去重计账（同一 epoch 的累计计数器只加差值；遥测清理空闲计数器后新 epoch 从零计），不把滚动 `WindowBytes` 每周期重复相加，不读取 conntrack。默认半衰期 `6h`，可配置，用于策略优先级而非安全保护线。
 - **无压力不主动删路由**：`idle_retention`（默认 24h）只用于清理未托管候选观测状态，不再让已托管路由硬过期；空闲历史路由保留作下次连接的缓存，信用继续衰减。
-- **路由池真满**（`len(managed) >= max_routes` 且有合格候选等待新增）：只在空闲托管路由中按当前信用从低到高淘汰，够本批新增所需位置即可；信用相等时较久未活跃优先。仅持有少量字节的小快突发先退出，持续大户靠真实传输累积信用。
+- **路由池真满**（`len(managed) >= max_routes` 且有合格候选等待新增）：只在空闲托管路由中按当前信用从低到高淘汰，够本批新增所需位置即可；信用相等时较久未活跃优先。仅持有少量字节的小快突发先退出，持续大户靠真实传输累积信用。路由退出托管时清零旧信用但保留遥测累计计数基线，避免同一 epoch 再次观测时把历史全量重新加回，只累计之后的新增字节。
 - **并发压力按需处理**：`C_F_est >= target_connections` 时冻结新增并收紧准入；持续高占用、满足 `min_dwell` 和 `evict_ticks` 确认的低 CE 托管路由可被撤销（即使仍有活跃连接），恢复低于目标后清除未完成的待淘汰状态。撤 `/32` 只让**以后的新连接**走 O，不主动终止已有 conntrack，不会立即降低当前占用；已建立流结束后槽位自然释放。无压力时不会因为低 CE 或空闲而触发正常撤销。
 - `C_F_est >= hard_limit_ests` 仍走 `emergency_shed` 紧急保护；本程序仍是纯被动 IPFIX + 路由 REST，不查/不删 conntrack。
 
@@ -71,7 +71,7 @@ v0.2.5 起只使用被动 IPFIX，不查询连接表：
 - `slot_configured=false` 时 `C_F_est` 回退旧估算仅供 dry-run 诊断；**`dry_run=false` 且 `fast_interface_id=0` 会被配置校验拒绝**，避免再次按低估的并发放量。
 - 这是面向容量保护的有界启发式估算，**不是 conntrack 精确计数或硬件级上限**：有效驻留是实机统计窗口，不等同 RouterOS 单个连接的 OS timeout；依赖模板导出接口/控制位。NAT 端口重映射可能使双向无法合并而偏保守；完全静默超过有效驻留的连接可能被低估，瞬时新建突发也看不到。先用 `dry_run=true` 对比 `/status.telemetry.slots` 与实际占用并留足余量；修 RouterOS timeout、NAT/接口索引后必须重新校准。
 
-本次测试机：v0.2.5 排查期间曾临时把 `target_connections` 降到 200，确认无偏模型下 PID 能收紧并停止新增；随后已恢复默认 **2200**。当前 `hard_limit_ests=2700`、`dry_run=false`、`max_routes=50000`，v0.2.8 起使用有界驻留 + 仿射保护包络（增益1.0，绝对余量208），v0.2.9 加入流量信用与压力触发的按需淘汰（`route_credit_half_life=6h`）；目标/硬保护仍是软控制，不等于3000硬件保证。
+本次测试机：v0.2.5 排查期间曾临时把 `target_connections` 降到 200，确认无偏模型下 PID 能收紧并停止新增；随后已恢复默认 **2200**。当前 `hard_limit_ests=2700`、`dry_run=false`、`max_routes=50000`，v0.2.8 起使用有界驻留 + 仿射保护包络（增益1.0，绝对余量208），v0.2.10 加入流量信用与压力触发的按需淘汰（`route_credit_half_life=6h`）；目标/硬保护仍是软控制，不等于3000硬件保证。
 
 ## 3. 路由所有权与安全性
 
@@ -276,18 +276,18 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main
 测试覆盖：配置校验；IPFIX 模板/时间戳/序列；流区间字节/连接槽秒/重复报告去重/失序/缺口冻结/窗口滑动；已完成短突发（含亚秒流）在活跃外推归零后仍合格并可被提升；PID 符号、死区、抗饱和、斜率限制、冻结恢复；连续确认/滞回/最短驻留/并发压力才撤销低效路由/容量只驱逐空闲/紧急撤离；自有 comment 与冲突保护、REST 过滤和限速；假 RouterOS REST 与真实 UDP IPFIX 的端到端测试。
 测试覆盖补充：IPFIX 接口/控制位解码；双向 F conversation 合并；established/closing/handshake-only/UDP 驻留边界；安全系数取整与非 F 流量排除；无效槽时间戳冻结；总 F guard 替代仅 owned active 估算并触发紧急保护。
 v0.2.8 增加：`slot_guard_margin` 配置校验；仿射增益/加法余量与零观测零 guard；25 个独立审计样本的保护包络回归测试（含最小105条余量）。
-v0.2.9 增加：被动流报告的增量字节去重/epoch 重置与空闲计数清理；信用半衰期和惰性衰减；无压力保留空闲路由；信用只在池满时为所需名额淘汰（较新低贡献也可先于较旧大户）；并发压力冻结新增、取消恢复后的待淘汰、持续确认后撤销低效托管路由；半衰期及池满名额边界测试。
+v0.2.10 增加：被动流报告的增量字节去重/epoch 重置与空闲计数清理；信用半衰期和惰性衰减；无压力保留空闲路由；信用只在池满时为所需名额淘汰（较新低贡献也可先于较旧大户）；并发压力冻结新增、取消恢复后的待淘汰、持续确认后撤销低效托管路由；半衰期及池满名额边界测试。v0.2.10 修正容量淘汰后同一遥测 epoch 仍存活时信用基线丢失导致旧信用复活：退出托管时清零信用但保留增量基线，只累计后续新增字节，并加回归测试。
 
 ## 9. CI 与自动发布
 
 `.github/workflows/ci.yml`：
 
 - 推送到 `main`、Pull Request 或手动触发时：检查 `gofmt`、`go vet ./...`、`go test ./... -count=1`，并交叉编译 linux/amd64、linux/arm64 做构建冒烟。
-- 推送形如 `v0.2.9` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
+- 推送形如 `v0.2.10` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
 
 ```bash
-git tag -a v0.2.9 -m "rosflowd v0.2.9"
-git push origin v0.2.9
+git tag -a v0.2.10 -m "rosflowd v0.2.10"
+git push origin v0.2.10
 ```
 
 本地 `make dist VERSION=0.2.9` 与 CI 使用相同构建方式；Release 的版本号来自 tag（去掉前缀 `v`），会覆盖 `cmd/rosflowd/main.go` 里的默认版本。

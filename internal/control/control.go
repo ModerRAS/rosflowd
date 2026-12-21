@@ -162,10 +162,18 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 		extraSet[ip] = true
 	}
 
-	// Routes that disappeared outside rosflowd stop being managed here.
+	// Routes that disappeared (including capacity victims) stop being managed
+	// and lose their credit, but keep the additive-byte baseline. Deleting the
+	// whole state here would make the still-live telemetry counter look brand
+	// new and resurrect the old lifetime credit on the next observation.
 	for ip, s := range c.states {
 		if s.managed && !ownedSet[ip] {
-			delete(c.states, ip)
+			s.managed = false
+			s.creditBytes = 0
+			s.creditAt = now
+			s.promoteStreak = 0
+			s.evictStreak = 0
+			s.evictPending = false
 		}
 	}
 	for ip := range ownedSet {
@@ -472,10 +480,14 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 		}
 	}
 
-	// Prune non-managed candidate states with no recent observation.
+	// Prune non-managed candidate states with no recent observation. While the
+	// telemetry additive counter is still alive, keep its baseline even if a
+	// custom observation retention is shorter than the telemetry retention.
 	for ip, s := range c.states {
 		if !s.managed && s.promoteStreak == 0 && now.Sub(s.lastSeen) > c.cfg.IdleRetention.Duration {
-			delete(c.states, ip)
+			if _, counterLive := snap.Delivered[ip]; !counterLive {
+				delete(c.states, ip)
+			}
 		}
 	}
 	c.lastDecision = cloneDecision(dec)

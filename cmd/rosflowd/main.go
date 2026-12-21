@@ -19,7 +19,7 @@ import (
 	"rosflowd/internal/telemetry"
 )
 
-var version = "0.2.9"
+var version = "0.2.10"
 
 func main() { os.Exit(run()) }
 

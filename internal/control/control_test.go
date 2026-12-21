@@ -307,9 +307,15 @@ func TestCapacityEvictsLeastDecayedCreditEvenIfNewer(t *testing.T) {
 	}
 	// Only after the removal is reflected in verified ownership can admission proceed.
 	t2 := t1.Add(30 * time.Second)
-	dec = ctrl.Evaluate(t2, creditSnapshot(t2, map[netip.Addr]telemetry.IPStats{cand: obs(1, 3000, true)}, delivered), []netip.Addr{a}, nil)
+	// b returns with the same live telemetry epoch. Its old 20-byte credit must
+	// stay cleared; only the new 10-byte delta is accrued, never the full 30.
+	delivered[b] = telemetry.DeliveredBytes{Total: 30, Epoch: 1}
+	dec = ctrl.Evaluate(t2, creditSnapshot(t2, map[netip.Addr]telemetry.IPStats{b: obs(0, 0, false), cand: obs(1, 3000, true)}, delivered), []netip.Addr{a}, nil)
 	if len(dec.Add) != 1 || dec.Add[0] != cand || len(dec.Remove) != 0 {
 		t.Fatalf("candidate not admitted after credit eviction: add=%v remove=%v", dec.Add, dec.Remove)
+	}
+	if got := memberCredit(t, ctrl, b); !closeEnough(got, 10, 1e-6) {
+		t.Fatalf("evicted route credit was not reset on re-observation: got %v want 10", got)
 	}
 
 	// Active routes are never capacity victims, regardless of credit or age.
