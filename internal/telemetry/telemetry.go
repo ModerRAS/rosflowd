@@ -67,9 +67,25 @@ type Snapshot struct {
 	Reasons      []string               `json:"reasons,omitempty"`
 	LastRecordAt time.Time              `json:"last_record_at,omitempty"`
 	Stats        map[netip.Addr]IPStats `json:"-"`
-	Diagnostics  Diagnostics            `json:"diagnostics"`
-	ActiveFlows  int                    `json:"active_flows"`
-	Slots        SlotStats              `json:"slots"`
+	// Delivered holds additive passive download bytes since telemetry start. The
+	// monotonic per-IP counter is separate from the rolling window used for CE.
+	// Epoch changes whenever an idle counter is pruned, so a later baseline is a
+	// new contribution rather than negative/duplicate traffic.
+	Delivered   map[netip.Addr]DeliveredBytes `json:"-"`
+	Diagnostics Diagnostics                   `json:"diagnostics"`
+	ActiveFlows int                           `json:"active_flows"`
+	Slots       SlotStats                     `json:"slots"`
+}
+
+type DeliveredBytes struct {
+	Total uint64 `json:"total"`
+	Epoch uint64 `json:"epoch"`
+}
+
+type byteTotal struct {
+	bytes    uint64
+	epoch    uint64
+	lastSeen time.Time
 }
 
 type bucket struct {
@@ -113,6 +129,8 @@ type Telemetry struct {
 	buckets         map[int64]*bucket
 	flows           map[flowKey]*flowState
 	slots           map[slotKey]*slotEntry
+	byteTotals      map[netip.Addr]*byteTotal
+	nextByteEpoch   uint64
 	seqs            map[seqKey]*seqState
 	lastRecordAt    time.Time
 	incompleteUntil time.Time
@@ -145,7 +163,7 @@ func New(cfg Config, started time.Time) (*Telemetry, error) {
 	return &Telemetry{
 		cfg: cfg, buckets: make(map[int64]*bucket), flows: make(map[flowKey]*flowState),
 		seqs: make(map[seqKey]*seqState), startedAt: started,
-		slots: make(map[slotKey]*slotEntry),
+		slots: make(map[slotKey]*slotEntry), byteTotals: make(map[netip.Addr]*byteTotal),
 	}, nil
 }
 
@@ -389,7 +407,31 @@ func (t *Telemetry) observeRecordLocked(exporter string, rec netflow.Record, now
 		t.flows[key] = st
 	}
 	t.diag.AcceptedReports++
+	t.addDeliveredLocked(rec.SrcAddress, rec.Octets, now)
 	t.addIntervalLocked(rec.SrcAddress, segStart, rec.EndMillis, rec.Octets, now)
+}
+
+// addDeliveredLocked accounts each accepted flow report exactly once. It is
+// intentionally independent of the clipping in the rolling CE window.
+func (t *Telemetry) addDeliveredLocked(ip netip.Addr, octets uint64, now time.Time) {
+	if octets == 0 {
+		return
+	}
+	bt := t.byteTotals[ip]
+	if bt == nil {
+		t.nextByteEpoch++
+		if t.nextByteEpoch == 0 {
+			t.nextByteEpoch++
+		}
+		bt = &byteTotal{epoch: t.nextByteEpoch}
+		t.byteTotals[ip] = bt
+	}
+	bt.lastSeen = now
+	if ^uint64(0)-bt.bytes < octets {
+		bt.bytes = ^uint64(0)
+	} else {
+		bt.bytes += octets
+	}
 }
 
 func (t *Telemetry) bucketLocked(sec int64) *bucket {
@@ -457,6 +499,20 @@ func (t *Telemetry) Snapshot(now time.Time) Snapshot {
 	defer t.mu.Unlock()
 	for _, st := range t.seqs {
 		t.expirePendingSequencesLocked(st, now, false)
+	}
+
+	// Additive byte counters are needed across several control cycles, but an
+	// IP that has been silent for a full flow-retention interval must not leave
+	// unbounded state. Re-observation creates a new epoch starting at zero.
+	byteRetention := t.cfg.Window + t.cfg.ActiveTimeout + t.cfg.InactiveTimeout
+	for ip, bt := range t.byteTotals {
+		if now.Sub(bt.lastSeen) > byteRetention {
+			delete(t.byteTotals, ip)
+		}
+	}
+	delivered := make(map[netip.Addr]DeliveredBytes, len(t.byteTotals))
+	for ip, bt := range t.byteTotals {
+		delivered[ip] = DeliveredBytes{Total: bt.bytes, Epoch: bt.epoch}
 	}
 
 	windowStart := now.Add(-t.cfg.Window)
@@ -537,7 +593,7 @@ func (t *Telemetry) Snapshot(now time.Time) Snapshot {
 	}
 	return Snapshot{
 		At: now, Healthy: len(reasons) == 0, Reasons: reasons,
-		LastRecordAt: t.lastRecordAt, Stats: stats, Diagnostics: t.diag,
+		LastRecordAt: t.lastRecordAt, Stats: stats, Delivered: delivered, Diagnostics: t.diag,
 		ActiveFlows: activeFlows, Slots: t.slotStatsLocked(now),
 	}
 }

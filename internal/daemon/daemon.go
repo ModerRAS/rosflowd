@@ -70,6 +70,7 @@ type PIDStatus struct {
 	U             float64 `json:"u"`
 	Cutoff        float64 `json:"cutoff_bytes_per_conn_sec"`
 	Emergency     bool    `json:"emergency"`
+	Pressure      bool    `json:"pressure"`
 	EmergencyShed bool    `json:"emergency_shed_enabled"`
 	Fresh         bool    `json:"fresh"`
 }
@@ -110,6 +111,7 @@ type IPStatus struct {
 	AddedAt           time.Time `json:"added_at,omitempty"`
 	LastActiveAt      time.Time `json:"last_active_at,omitempty"`
 	LastCE            float64   `json:"last_ce"`
+	CreditBytes       float64   `json:"credit_bytes"`
 	PromoteStreak     int       `json:"promote_streak"`
 	EvictStreak       int       `json:"evict_streak"`
 	EvictPending      bool      `json:"evict_pending"`
@@ -142,6 +144,7 @@ type RuntimeStatus struct {
 	PromoteTicks           int     `json:"promote_ticks"`
 	EvictTicks             int     `json:"evict_ticks"`
 	KeepFactor             float64 `json:"keep_factor"`
+	RouteCreditHalfLifeSec float64 `json:"route_credit_half_life_seconds"`
 	FastInterfaceID        uint32  `json:"fast_interface_id"`
 	SlotSafetyFactor       float64 `json:"slot_safety_factor"`
 	SlotGuardMargin        int     `json:"slot_guard_margin"`
@@ -260,7 +263,7 @@ func (d *Daemon) buildIPs(snap telemetry.Snapshot, valid map[netip.Addr]routes.R
 			ConnectionSeconds: obs.ConnectionSeconds, ActiveConnections: obs.ActiveConnections,
 			Efficiency: obs.Efficiency, Eligible: obs.Eligible,
 			Owned: owned, ExtraOnF: d.extraF[ip], Managed: ms.Managed,
-			AddedAt: ms.AddedAt, LastActiveAt: ms.LastActiveAt, LastCE: ms.LastCE,
+			AddedAt: ms.AddedAt, LastActiveAt: ms.LastActiveAt, LastCE: ms.LastCE, CreditBytes: ms.CreditBytes,
 			PromoteStreak: ms.PromoteStreak, EvictStreak: ms.EvictStreak, EvictPending: ms.EvictPending,
 		})
 	}
@@ -289,6 +292,7 @@ func (d *Daemon) storeStatus(s Status) {
 		PromoteTicks:           d.cfg.Control.PromoteTicks,
 		EvictTicks:             d.cfg.Control.EvictTicks,
 		KeepFactor:             d.cfg.Control.KeepFactor,
+		RouteCreditHalfLifeSec: d.cfg.Control.RouteCreditHalfLife.Duration.Seconds(),
 		FastInterfaceID:        d.cfg.Telemetry.FastInterfaceID,
 		SlotSafetyFactor:       d.cfg.Telemetry.SlotSafetyFactor,
 		SlotGuardMargin:        d.cfg.Telemetry.SlotGuardMargin,
@@ -461,7 +465,7 @@ func (d *Daemon) ControlTick(ctx context.Context, now time.Time) {
 			Target: decision.Target, HardLimit: decision.HardLimit, CFEst: decision.CFEst,
 			Error: decision.Error, Integral: decision.Integral, Derivative: decision.Derivative,
 			U: decision.U, Cutoff: decision.Cutoff, Emergency: decision.Emergency,
-			EmergencyShed: decision.EmergencyShed, Fresh: decision.Fresh,
+			EmergencyShed: decision.EmergencyShed, Pressure: decision.Pressure, Fresh: decision.Fresh,
 		},
 		Routes: routesStatus,
 		IPs:    d.buildIPs(snap, validOwned, d.ctrl.Members()),
@@ -472,7 +476,7 @@ func (d *Daemon) ControlTick(ctx context.Context, now time.Time) {
 		"candidate_ips", len(snap.Stats), "eligible_ips", eligibleIPCount(snap), "active_flows", snap.ActiveFlows,
 		"owned_routes", len(validOwned), "extra_on_f", len(extraAddrs),
 		"pending_add", len(decision.Add), "pending_remove", len(decision.Remove),
-		"emergency", decision.Emergency, "dry_run", d.cfg.DryRun)
+		"pressure", decision.Pressure, "emergency", decision.Emergency, "dry_run", d.cfg.DryRun)
 
 	if d.cfg.DryRun {
 		if len(decision.Add) > 0 {

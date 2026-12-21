@@ -265,3 +265,43 @@ func TestZeroDurationFlowAndStale(t *testing.T) {
 		t.Fatalf("zero-duration flow wrong: %+v", st)
 	}
 }
+
+func TestDeliveredBytesAdditiveEpochAndPrune(t *testing.T) {
+	t0 := time.Unix(1700000000, 0)
+	tel := testTelemetry(t, t0)
+	ip := netip.MustParseAddr("203.0.113.40")
+	start, end1 := t0, t0.Add(10*time.Second)
+	rec := flow(ip.String(), "192.168.1.50", 443, 50000, 6, start, end1, 1000)
+	tel.ObserveMessage("e", dataMsg(1, rec), end1)
+	snap := tel.Snapshot(end1)
+	got, ok := snap.Delivered[ip]
+	if !ok || got.Total != 1000 || got.Epoch == 0 {
+		t.Fatalf("initial delivered counter=%+v ok=%v", got, ok)
+	}
+	epoch := got.Epoch
+	// Re-export of the same final record must not charge credit twice.
+	tel.ObserveMessage("e", dataMsg(2, rec), end1)
+	snap = tel.Snapshot(end1)
+	if got := snap.Delivered[ip]; got.Total != 1000 || got.Epoch != epoch {
+		t.Fatalf("duplicate report changed credit: %+v", got)
+	}
+	// Reports carry incremental octets; only the delta accrues alongside decay.
+	end2 := t0.Add(20 * time.Second)
+	tel.ObserveMessage("e", dataMsg(3, flow(ip.String(), "192.168.1.50", 443, 50000, 6, start, end2, 300)), end2)
+	snap = tel.Snapshot(end2)
+	if got := snap.Delivered[ip]; got.Total != 1300 || got.Epoch != epoch {
+		t.Fatalf("incremental report wrong: %+v", got)
+	}
+	// After a full flow-retention idle period the counter is pruned. Returning
+	// traffic starts a new epoch and must not subtract the old cumulative total.
+	idle := t0.Add(200 * time.Second)
+	if _, ok := tel.Snapshot(idle).Delivered[ip]; ok {
+		t.Fatal("idle additive byte counter was not pruned")
+	}
+	back := idle.Add(time.Second)
+	tel.ObserveMessage("e", dataMsg(4, flow(ip.String(), "192.168.1.50", 443, 50001, 6, idle.Add(-5*time.Second), idle, 40)), back)
+	got, ok = tel.Snapshot(back).Delivered[ip]
+	if !ok || got.Total != 40 || got.Epoch == epoch {
+		t.Fatalf("new epoch after prune=%+v ok=%v oldEpoch=%d", got, ok, epoch)
+	}
+}

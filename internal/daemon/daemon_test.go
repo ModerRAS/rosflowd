@@ -201,18 +201,28 @@ func (ioDiscard) Write(p []byte) (int, error) { return len(p), nil }
 
 // feedDownload emits one IPFIX data message for download flow D232 -> client.
 func (h *harness) feedDownload(now time.Time, src string, dur time.Duration, octets uint64) {
+	h.feedDownloadOn(now, src, dur, octets, 0)
+}
+
+// feedFastDownload marks the record as entering/leaving the fast WAN so the
+// passive slot guard also sees it. Used by pressure-gated retirement tests.
+func (h *harness) feedFastDownload(now time.Time, src string, dur time.Duration, octets uint64) {
+	h.feedDownloadOn(now, src, dur, octets, h.cfg.Telemetry.FastInterfaceID)
+}
+
+func (h *harness) feedDownloadOn(now time.Time, src string, dur time.Duration, octets uint64, iface uint32) {
 	h.t.Helper()
 	h.seq++
 	start := now.Add(-dur)
 	rec := netflow.Record{
 		DomainID: 1, SrcAddress: netip.MustParseAddr(src), DstAddress: netip.MustParseAddr("192.168.1.50"),
 		SrcPort: 443, DstPort: 50000, Protocol: 6, Octets: octets,
-		StartMillis: uint64(start.UnixMilli()), EndMillis: uint64(now.UnixMilli()), HasStart: true, HasEnd: true,
+		IngressInterface: iface,
+		StartMillis:      uint64(start.UnixMilli()), EndMillis: uint64(now.UnixMilli()), HasStart: true, HasEnd: true,
 	}
 	msg := netflow.Message{Version: netflow.VersionIPFIX, Sequence: h.seq, DomainID: 1, DataRecords: 1, Records: []netflow.Record{rec}}
 	h.tel.ObserveMessage("router", msg, now)
 }
-
 func (h *harness) tick(at time.Time) Status {
 	h.t.Helper()
 	h.now = at
@@ -381,7 +391,7 @@ func TestControlTickOwnedQueryErrorSkipsAllMutations(t *testing.T) {
 	}
 }
 
-func TestIdlePendingRemovalDeletesOnlyOwnedValidRoute(t *testing.T) {
+func TestIdleRouteRetainedWithoutConcurrencyPressure(t *testing.T) {
 	const d = "203.0.113.15"
 	owned := fixedRoute("*1", d, "pppoe-outF", testComment)
 	anomaly := fixedRoute("*9", "203.0.113.16", "wrong-gateway", testComment)
@@ -392,71 +402,67 @@ func TestIdlePendingRemovalDeletesOnlyOwnedValidRoute(t *testing.T) {
 	}
 	h := newHarness(t, fake, cfgMut)
 	t0 := h.now
+	// Unmarked flow is not F occupancy: guarded=0, so no pressure and no removal.
 	h.feedDownload(t0, d, 5*time.Second, 10000)
 	st := h.tick(t0)
-	if st.Routes.ValidManaged != 1 {
-		t.Fatalf("valid managed=%d want 1, anomalies=%v", st.Routes.ValidManaged, st.Routes.Anomalies)
+	if st.Routes.ValidManaged != 1 || st.PID.Pressure {
+		t.Fatalf("valid managed=%d pressure=%v anomalies=%v", st.Routes.ValidManaged, st.PID.Pressure, st.Routes.Anomalies)
 	}
-	t1 := t0.Add(20 * time.Second)
-	h.feedDownload(t1, "203.0.113.201", 2*time.Second, 100) // keep telemetry fresh
-	st = h.tick(t1)
-	if len(st.Routes.PendingRemove) != 0 {
-		t.Fatalf("removed before idle retention: %v", st.Routes.PendingRemove)
-	}
-	t2 := t0.Add(31 * time.Second)
-	h.feedDownload(t2, "203.0.113.202", 2*time.Second, 100)
-	st = h.tick(t2)
-	if len(st.Routes.PendingRemove) != 1 || st.Routes.PendingRemove[0] != d {
-		t.Fatalf("pending remove=%v want [%s]", st.Routes.PendingRemove, d)
+	for _, at := range []time.Time{t0.Add(20 * time.Second), t0.Add(31 * time.Second), t0.Add(24 * time.Hour)} {
+		h.feedDownload(at, "203.0.113.201", 2*time.Second, 100) // keep telemetry fresh
+		st = h.tick(at)
+		if len(st.Routes.PendingRemove) != 0 || st.Routes.Counters.Removed != 0 {
+			t.Fatalf("idle route removed without pressure at %v: pending=%v removed=%d", at.Sub(t0), st.Routes.PendingRemove, st.Routes.Counters.Removed)
+		}
 	}
 	fake.mu.Lock()
-	if len(fake.delCalls) != 1 || fake.delCalls[0] != "*1" {
-		t.Fatalf("delete calls=%v want [*1]", fake.delCalls)
-	}
-	if len(fake.owned) != 1 || fake.owned[0].ID != "*9" {
-		t.Fatalf("wrong routes remain: %+v", fake.owned)
+	if len(fake.delCalls) != 0 || len(fake.owned) != 2 {
+		t.Fatalf("route/accounting changed without pressure: dels=%v owned=%+v", fake.delCalls, fake.owned)
 	}
 	fake.mu.Unlock()
-	if st.Routes.Counters.Removed != 1 || st.Routes.Counters.Errors != 0 {
-		t.Fatalf("counters after delete: %+v", st.Routes.Counters)
-	}
 }
 
-func TestDeleteFailureIsRetriedNotCountedAsSuccess(t *testing.T) {
+func TestPressureRetirementDeleteFailureIsRetried(t *testing.T) {
 	const d = "203.0.113.17"
 	owned := fixedRoute("*1", d, "pppoe-outF", testComment)
 	fake := newFakeRM(owned)
 	fake.delErrs["*1"] = errors.New("HTTP 500")
 	cfgMut := func(c *config.Config) {
-		c.Control.IdleRetention = config.Duration{Duration: time.Second}
+		c.Control.MinDwell = config.Duration{Duration: 30 * time.Second}
+		c.Control.HardLimitEsts = 1000 // guarded209 is pressure but not emergency
 		c.Telemetry.ExpectedFlowActiveTimeout = config.Duration{Duration: 2 * time.Second}
 		c.Telemetry.ExpectedFlowInactiveTimeout = config.Duration{Duration: time.Second}
 	}
 	h := newHarness(t, fake, cfgMut)
 	t0 := h.now
-	h.feedDownload(t0, d, 5*time.Second, 10000)
-	h.tick(t0)
-	t1 := t0.Add(12 * time.Second)
-	h.feedDownload(t1, "203.0.113.203", 1*time.Second, 100)
-	st := h.tick(t1)
-	if st.Routes.Counters.Removed != 0 || st.Routes.Counters.Errors != 1 {
-		t.Fatalf("failed delete should count error only: %+v", st.Routes.Counters)
+	h.feedFastDownload(t0, d, 5*time.Second, 10000)
+	st := h.tick(t0)
+	if !st.PID.Pressure || st.PID.Emergency || len(st.Routes.PendingRemove) != 0 {
+		t.Fatalf("min-dwell pressure setup wrong: pid=%+v pending=%v", st.PID, st.Routes.PendingRemove)
+	}
+	// Wait until the high-CE burst is out of the window and its slot hold expired.
+	t1 := t0.Add(130 * time.Second)
+	h.feedFastDownload(t1, d, 5*time.Second, 100) // CE=20 B/conn-sec, well below cutoff
+	st = h.tick(t1)
+	if st.Routes.Counters.Removed != 0 || st.Routes.Counters.Errors != 1 || len(st.Routes.PendingRemove) != 1 {
+		t.Fatalf("first confirmed low-CE retirement failed: pending=%v counters=%+v", st.Routes.PendingRemove, st.Routes.Counters)
 	}
 	fake.mu.Lock()
 	if len(fake.owned) != 1 || len(fake.delCalls) != 1 {
 		t.Fatalf("fake state after failed delete: owned=%+v dels=%v", fake.owned, fake.delCalls)
 	}
 	fake.mu.Unlock()
-	// Next cycle retries the same removal.
-	h.feedDownload(t1.Add(30*time.Second), "203.0.113.204", 1*time.Second, 100)
-	st = h.tick(t1.Add(30 * time.Second))
+	// Next cycle still under pressure retries the same removal without breaking established flows.
+	t2 := t1.Add(30 * time.Second)
+	h.feedFastDownload(t2, d, 5*time.Second, 100)
+	st = h.tick(t2)
 	fake.mu.Lock()
 	if len(fake.delCalls) != 2 || len(fake.owned) != 1 {
 		t.Fatalf("delete not retried: owned=%+v dels=%v", fake.owned, fake.delCalls)
 	}
 	fake.mu.Unlock()
-	if st.Routes.Counters.Errors < 2 {
-		t.Fatalf("errors not accumulated: %+v", st.Routes.Counters)
+	if st.Routes.Counters.Errors != 2 || st.Routes.Counters.Removed != 0 {
+		t.Fatalf("failed deletes accounting wrong: %+v", st.Routes.Counters)
 	}
 }
 

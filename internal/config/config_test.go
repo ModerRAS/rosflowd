@@ -38,6 +38,9 @@ func TestDefaultValidConfig(t *testing.T) {
 	if c.Telemetry.SlotSafetyFactor != 1.0 || c.Telemetry.SlotGuardMargin != 208 {
 		t.Fatalf("unexpected calibrated guard defaults: factor=%v margin=%d", c.Telemetry.SlotSafetyFactor, c.Telemetry.SlotGuardMargin)
 	}
+	if c.Control.RouteCreditHalfLife.Duration != 6*time.Hour {
+		t.Fatalf("unexpected route credit half-life default: %v", c.Control.RouteCreditHalfLife.Duration)
+	}
 }
 
 func TestLoadRoundTripAndDefaults(t *testing.T) {
@@ -78,6 +81,8 @@ func TestValidationRejectsBadValues(t *testing.T) {
 		{"route distance high", func(c *Config) { c.Control.RouteDistance = 256 }, "route_distance"},
 		{"max routes high", func(c *Config) { c.Control.MaxRoutes = 100001 }, "max_routes"},
 		{"keep factor zero", func(c *Config) { c.Control.KeepFactor = 0 }, "keep_factor"},
+		{"credit half-life zero", func(c *Config) { c.Control.RouteCreditHalfLife = Duration{} }, "route_credit_half_life"},
+		{"credit half-life negative", func(c *Config) { c.Control.RouteCreditHalfLife = Duration{-time.Second} }, "route_credit_half_life"},
 		{"no adds", func(c *Config) { c.Control.MaxAddsPerCycle = 0 }, "max_adds_per_cycle"},
 		{"bad interval", func(c *Config) { c.Control.Interval = Duration{} }, "control.interval"},
 		{"missing fast interface", func(c *Config) { c.DryRun = false; c.Telemetry.FastInterfaceID = 0 }, "fast_interface_id"},

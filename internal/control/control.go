@@ -19,6 +19,11 @@ type memberState struct {
 	lastActiveAt  time.Time
 	lastSeen      time.Time
 	lastCE        float64
+	creditBytes   float64
+	creditAt      time.Time
+	byteTotal     uint64
+	byteEpoch     uint64
+	byteSeen      bool
 	promoteStreak int
 	evictStreak   int
 	evictPending  bool
@@ -37,8 +42,11 @@ type Decision struct {
 	Cutoff        float64
 	Emergency     bool
 	EmergencyShed bool
-	Add           []netip.Addr
-	Remove        []netip.Addr
+	// Pressure means the guarded occupancy has reached Target. New routes are
+	// withheld; sustained low-efficiency route retirement is allowed.
+	Pressure bool
+	Add      []netip.Addr
+	Remove   []netip.Addr
 }
 
 type MemberStatus struct {
@@ -48,6 +56,7 @@ type MemberStatus struct {
 	LastActiveAt  time.Time  `json:"last_active_at,omitempty"`
 	LastSeen      time.Time  `json:"last_seen,omitempty"`
 	LastCE        float64    `json:"last_ce"`
+	CreditBytes   float64    `json:"credit_bytes"`
 	PromoteStreak int        `json:"promote_streak"`
 	EvictStreak   int        `json:"evict_streak"`
 	EvictPending  bool       `json:"evict_pending"`
@@ -91,6 +100,53 @@ func clamp(v, lo, hi float64) float64 {
 
 func addrLess(a, b netip.Addr) bool { return a.Compare(b) < 0 }
 
+// decayedCredit returns the byte credit at now. Decay is computed lazily from
+// elapsed wall time rather than by a periodic full-map sweep. While bytes keep
+// arriving the additions sustain an equilibrium proportional to recent volume;
+// once idle the contribution continuously approaches zero.
+func decayedCredit(credit float64, from, to time.Time, halfLife time.Duration) float64 {
+	if credit <= 0 {
+		return 0
+	}
+	if halfLife <= 0 {
+		return credit
+	}
+	if from.IsZero() || !to.After(from) {
+		return credit
+	}
+	halves := to.Sub(from).Seconds() / halfLife.Seconds()
+	return credit * math.Exp2(-halves)
+}
+
+func (c *Controller) creditAt(s *memberState, now time.Time) float64 {
+	return decayedCredit(s.creditBytes, s.creditAt, now, c.cfg.RouteCreditHalfLife.Duration)
+}
+
+// accrueCredits consumes only monotonic deltas from accepted passive IPFIX
+// reports. An epoch change means telemetry pruned an idle counter; the new
+// total is added from zero instead of being mistaken for a negative delta.
+func (c *Controller) accrueCredits(now time.Time, delivered map[netip.Addr]telemetry.DeliveredBytes) {
+	for ip, d := range delivered {
+		s := c.states[ip]
+		if s == nil {
+			continue
+		}
+		s.creditBytes = c.creditAt(s, now)
+		s.creditAt = now
+		var delta uint64
+		if s.byteSeen && s.byteEpoch == d.Epoch && d.Total >= s.byteTotal {
+			delta = d.Total - s.byteTotal
+			s.byteTotal = d.Total
+		} else {
+			delta = d.Total
+			s.byteEpoch = d.Epoch
+			s.byteTotal = d.Total
+			s.byteSeen = true
+		}
+		s.creditBytes += float64(delta)
+	}
+}
+
 // Evaluate runs one low-frequency control cycle. owned is the verified set of
 // managed /32 routes currently installed toward the fast WAN; extra is the set
 // of untagged routes found already pointing there (counted conservatively in
@@ -127,6 +183,7 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 			s.evictPending = false
 		}
 	}
+	c.accrueCredits(now, snap.Delivered)
 
 	cf := 0.0
 	if snap.Slots.Configured {
@@ -157,8 +214,20 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 		Target: c.cfg.TargetConnections, HardLimit: c.cfg.HardLimitEsts,
 		Error:    (c.cfg.TargetConnections - cf) / c.cfg.TargetConnections,
 		Integral: c.integral, Derivative: c.derivative, U: c.u, Cutoff: c.cutoff,
+		Pressure:      cf >= c.cfg.TargetConnections,
 		EmergencyShed: c.cfg.EmergencyShed,
 		Emergency:     cf >= c.cfg.HardLimitEsts,
+	}
+	if dec.Fresh && !dec.Pressure {
+		// No concurrency pressure: an earlier prospective retirement is no
+		// longer justified. Idle routes stay cached; their credit decays but is
+		// only consulted when the route pool actually needs space.
+		for _, s := range c.states {
+			if s.managed {
+				s.evictStreak = 0
+				s.evictPending = false
+			}
+		}
 	}
 
 	if !snap.Healthy {
@@ -188,7 +257,10 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 			s.lastActiveAt = now
 		}
 		if s.managed {
-			if obs.ActiveConnections > 0 {
+			// Retire low-efficiency destinations for future connections only
+			// while occupancy is at/above target. Established flows are never
+			// terminated by rosflowd; removing the /32 only sends new flows to O.
+			if dec.Pressure && obs.ActiveConnections > 0 {
 				s.lastCE = obs.Efficiency
 				if obs.Eligible {
 					if obs.Efficiency >= cutoff*c.cfg.KeepFactor {
@@ -210,7 +282,7 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 			// Route selection is predictive: a completed short burst with high
 			// slot efficiency can be promoted before its next connection arrives.
 			// ActiveConnections is not an admission prerequisite; it is used to
-			// estimate capacity and to avoid removing a route while in use.
+			// estimate capacity and gate future-flow retirement hysteresis.
 			s.promoteStreak++
 		} else {
 			s.promoteStreak = 0
@@ -233,33 +305,31 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 		}
 	}
 
-	// Normal idle removals: pending active-time eviction or expired idle history.
+	// Prospective low-efficiency retirement. Removing a /32 only redirects
+	// FUTURE connections to O; it does not terminate established flows or
+	// immediately lower occupied conntrack slots. It is therefore gated by
+	// pressure and confirmed hysteresis, and low per-slot CE is the ranking.
+	// Idle age is never a retirement reason.
 	type remCand struct {
-		ip      netip.Addr
-		pending bool
-		lastAt  time.Time
-		lastCE  float64
+		ip     netip.Addr
+		lastAt time.Time
+		lastCE float64
 	}
 	var normal []remCand
-	for ip := range ownedSet {
-		s := c.states[ip]
-		obs, ok := snap.Stats[ip]
-		if ok && obs.ActiveConnections > 0 {
-			continue // never remove an active managed route outside emergency
-		}
-		if s.evictPending || now.Sub(s.lastActiveAt) >= c.cfg.IdleRetention.Duration {
-			normal = append(normal, remCand{ip: ip, pending: s.evictPending, lastAt: s.lastActiveAt, lastCE: s.lastCE})
+	if dec.Pressure {
+		for ip := range ownedSet {
+			s := c.states[ip]
+			if s.evictPending {
+				normal = append(normal, remCand{ip: ip, lastAt: s.lastActiveAt, lastCE: s.lastCE})
+			}
 		}
 	}
 	sort.Slice(normal, func(i, j int) bool {
-		if normal[i].pending != normal[j].pending {
-			return normal[i].pending
+		if normal[i].lastCE != normal[j].lastCE {
+			return normal[i].lastCE < normal[j].lastCE
 		}
 		if !normal[i].lastAt.Equal(normal[j].lastAt) {
 			return normal[i].lastAt.Before(normal[j].lastAt)
-		}
-		if normal[i].lastCE != normal[j].lastCE {
-			return normal[i].lastCE < normal[j].lastCE
 		}
 		return addrLess(normal[i].ip, normal[j].ip)
 	})
@@ -308,7 +378,9 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 		return dec
 	}
 
-	// Normal removals, capped per cycle.
+	// Confirmed low-efficiency retirement, capped per cycle. Active routes may
+	// be retired under sustained pressure: their existing connections stay in
+	// conntrack until they end, while new connections take O.
 	removed := make(map[netip.Addr]bool)
 	for _, rc := range normal {
 		if len(dec.Remove) >= c.cfg.MaxRemovesPerCycle {
@@ -340,54 +412,63 @@ func (c *Controller) Evaluate(now time.Time, snap telemetry.Snapshot, owned, ext
 		return addrLess(ready[i].ip, ready[j].ip)
 	})
 
-	capLeft := c.cfg.MaxRoutes - len(ownedSet)
-	if len(ready) > 0 && len(ownedSet) >= c.cfg.MaxRoutes {
-		// Route pool full: make room only by removing idle historical routes
-		// (oldest inactive first, then lowest historical CE).
-		type capCand struct {
-			ip     netip.Addr
-			lastAt time.Time
-			lastCE float64
-		}
-		var idle []capCand
-		for ip := range ownedSet {
-			if removed[ip] {
-				continue
+	// At target occupancy, freeze promotions. Existing rules may still be
+	// retired above; no route is removed to make room for another addition
+	// until estimated occupancy is below target again.
+	if !dec.Pressure {
+		capLeft := c.cfg.MaxRoutes - len(ownedSet)
+		if len(ready) > 0 && len(ownedSet) >= c.cfg.MaxRoutes {
+			// Route pool full: free only the number of slots needed for the next
+			// admission batch. Idle rules with the least decayed delivered-byte
+			// credit leave first; oldest idle time is only a tie-breaker. Credit
+			// never causes a deletion while the pool has room.
+			need := min(len(ready), c.cfg.MaxAddsPerCycle)
+			need = min(need, c.cfg.MaxRemovesPerCycle)
+			type capCand struct {
+				ip     netip.Addr
+				lastAt time.Time
+				credit float64
 			}
-			obs, ok := snap.Stats[ip]
-			if ok && obs.ActiveConnections > 0 {
-				continue
+			var idle []capCand
+			for ip := range ownedSet {
+				if removed[ip] {
+					continue
+				}
+				obs, ok := snap.Stats[ip]
+				if ok && obs.ActiveConnections > 0 {
+					continue
+				}
+				s := c.states[ip]
+				idle = append(idle, capCand{ip: ip, lastAt: s.lastActiveAt, credit: c.creditAt(s, now)})
 			}
-			s := c.states[ip]
-			idle = append(idle, capCand{ip: ip, lastAt: s.lastActiveAt, lastCE: s.lastCE})
-		}
-		sort.Slice(idle, func(i, j int) bool {
-			if !idle[i].lastAt.Equal(idle[j].lastAt) {
-				return idle[i].lastAt.Before(idle[j].lastAt)
+			sort.Slice(idle, func(i, j int) bool {
+				if idle[i].credit != idle[j].credit {
+					return idle[i].credit < idle[j].credit
+				}
+				if !idle[i].lastAt.Equal(idle[j].lastAt) {
+					return idle[i].lastAt.Before(idle[j].lastAt)
+				}
+				return addrLess(idle[i].ip, idle[j].ip)
+			})
+			for _, cc := range idle {
+				if len(dec.Remove) >= need || len(dec.Remove) >= c.cfg.MaxRemovesPerCycle {
+					break
+				}
+				dec.Remove = append(dec.Remove, cc.ip)
+				removed[cc.ip] = true
 			}
-			if idle[i].lastCE != idle[j].lastCE {
-				return idle[i].lastCE < idle[j].lastCE
+		} else if capLeft > 0 {
+			limit := c.cfg.MaxAddsPerCycle
+			if capLeft < limit {
+				limit = capLeft
 			}
-			return addrLess(idle[i].ip, idle[j].ip)
-		})
-		for _, cc := range idle {
-			if len(dec.Remove) >= c.cfg.MaxRemovesPerCycle {
-				break
+			for _, rc := range ready {
+				if len(dec.Add) >= limit {
+					break
+				}
+				dec.Add = append(dec.Add, rc.ip)
+				c.states[rc.ip].promoteStreak = 0
 			}
-			dec.Remove = append(dec.Remove, cc.ip)
-			removed[cc.ip] = true
-		}
-	} else if capLeft > 0 {
-		limit := c.cfg.MaxAddsPerCycle
-		if capLeft < limit {
-			limit = capLeft
-		}
-		for _, rc := range ready {
-			if len(dec.Add) >= limit {
-				break
-			}
-			dec.Add = append(dec.Add, rc.ip)
-			c.states[rc.ip].promoteStreak = 0
 		}
 	}
 
@@ -467,10 +548,11 @@ func (c *Controller) LastDecision() Decision { return cloneDecision(c.lastDecisi
 // routes for /status.
 func (c *Controller) Members() []MemberStatus {
 	out := make([]MemberStatus, 0, len(c.states))
+	at := c.lastDecision.At
 	for ip, s := range c.states {
 		out = append(out, MemberStatus{
 			IP: ip, Managed: s.managed, AddedAt: s.addedAt, LastActiveAt: s.lastActiveAt,
-			LastSeen: s.lastSeen, LastCE: s.lastCE, PromoteStreak: s.promoteStreak,
+			LastSeen: s.lastSeen, LastCE: s.lastCE, CreditBytes: c.creditAt(s, at), PromoteStreak: s.promoteStreak,
 			EvictStreak: s.evictStreak, EvictPending: s.evictPending,
 		})
 	}

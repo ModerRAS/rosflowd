@@ -66,15 +66,18 @@ type TelemetryConfig struct {
 }
 
 type ControlConfig struct {
-	Interval                  Duration `json:"interval"`
-	TargetConnections         float64  `json:"target_connections"`
-	HardLimitEsts             float64  `json:"hard_limit_ests"`
-	EmergencyShed             bool     `json:"emergency_shed"`
-	FastGateway               string   `json:"fast_gateway"`
-	RouteComment              string   `json:"route_comment"`
-	RouteDistance             int      `json:"route_distance"`
-	MaxRoutes                 int      `json:"max_routes"`
-	IdleRetention             Duration `json:"idle_retention"`
+	Interval          Duration `json:"interval"`
+	TargetConnections float64  `json:"target_connections"`
+	HardLimitEsts     float64  `json:"hard_limit_ests"`
+	EmergencyShed     bool     `json:"emergency_shed"`
+	FastGateway       string   `json:"fast_gateway"`
+	RouteComment      string   `json:"route_comment"`
+	RouteDistance     int      `json:"route_distance"`
+	MaxRoutes         int      `json:"max_routes"`
+	IdleRetention     Duration `json:"idle_retention"`
+	// RouteCreditHalfLife controls how quickly accumulated download-byte
+	// credit decays while a destination is not contributing new bytes.
+	RouteCreditHalfLife       Duration `json:"route_credit_half_life"`
 	MinDwell                  Duration `json:"min_dwell"`
 	KeepFactor                float64  `json:"keep_factor"`
 	PromoteTicks              int      `json:"promote_ticks"`
@@ -150,6 +153,7 @@ func Default() Config {
 			RouteDistance:             10,
 			MaxRoutes:                 50000,
 			IdleRetention:             Duration{24 * time.Hour},
+			RouteCreditHalfLife:       Duration{6 * time.Hour},
 			MinDwell:                  Duration{5 * time.Minute},
 			KeepFactor:                0.8,
 			PromoteTicks:              2,
@@ -306,6 +310,9 @@ func (c *Config) Validate() error {
 	}
 	if cc.IdleRetention.Duration < 0 {
 		add("control.idle_retention must not be negative")
+	}
+	if cc.RouteCreditHalfLife.Duration <= 0 || !finite(cc.RouteCreditHalfLife.Duration.Seconds()) {
+		add("control.route_credit_half_life must be positive and finite")
 	}
 	if cc.MinDwell.Duration < 0 {
 		add("control.min_dwell must not be negative")

@@ -53,6 +53,7 @@
     "route_distance": 10,
     "max_routes": 50000,
     "idle_retention": "24h",
+    "route_credit_half_life": "6h",
     "min_dwell": "5m",
     "keep_factor": 0.8,
     "promote_ticks": 2,

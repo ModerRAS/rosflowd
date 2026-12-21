@@ -157,16 +157,16 @@ func TestLegacyActiveEstimateStillUsedWithoutSlotConfiguration(t *testing.T) {
 	}
 }
 
-func TestHysteresisMinDwellEvictOnlyWhenIdle(t *testing.T) {
+func TestHysteresisPressureRetiresLowEfficiencyActiveRoute(t *testing.T) {
 	cfg := testConfig()
 	ctrl := New(cfg, zeroPID())
 	dip := netip.MustParseAddr("203.0.113.11")
 	t0 := time.Unix(1700000000, 0)
 	owned := []netip.Addr{dip}
-	below := map[netip.Addr]telemetry.IPStats{dip: obs(20, 750, true)} // below cutoff*0.8=800
+	below := map[netip.Addr]telemetry.IPStats{dip: obs(120, 750, true)} // 120 >= target 100; below cutoff*0.8=800
 	d := ctrl.Evaluate(t0, snap(t0, true, below), owned, nil)
-	if len(d.Remove) != 0 {
-		t.Fatalf("removed during min dwell: %v", d.Remove)
+	if !d.Pressure || len(d.Remove) != 0 {
+		t.Fatalf("min dwell: pressure=%v removed=%v", d.Pressure, d.Remove)
 	}
 	t1 := t0.Add(61 * time.Second)
 	d = ctrl.Evaluate(t1, snap(t1, true, below), owned, nil)
@@ -175,8 +175,10 @@ func TestHysteresisMinDwellEvictOnlyWhenIdle(t *testing.T) {
 	}
 	t2 := t1.Add(30 * time.Second)
 	d = ctrl.Evaluate(t2, snap(t2, true, below), owned, nil)
-	if len(d.Remove) != 0 {
-		t.Fatalf("active route must not be removed even when pending: %v", d.Remove)
+	// The route is still active. Revoking its /32 redirects only new flows;
+	// established flows are left alone and the slots drain naturally.
+	if len(d.Remove) != 1 || d.Remove[0] != dip {
+		t.Fatalf("sustained pressure should retire confirmed low-CE destination, got %v", d.Remove)
 	}
 	var pending bool
 	for _, m := range ctrl.Members() {
@@ -190,11 +192,6 @@ func TestHysteresisMinDwellEvictOnlyWhenIdle(t *testing.T) {
 	if !pending {
 		t.Fatal("route was not marked evict pending")
 	}
-	t3 := t2.Add(30 * time.Second)
-	d = ctrl.Evaluate(t3, snap(t3, true, nil), owned, nil)
-	if len(d.Remove) != 1 || d.Remove[0] != dip {
-		t.Fatalf("idle pending route should be removed, got %v", d.Remove)
-	}
 }
 
 func TestEfficiencyRecoveryCancelsPendingEviction(t *testing.T) {
@@ -203,11 +200,13 @@ func TestEfficiencyRecoveryCancelsPendingEviction(t *testing.T) {
 	dip := netip.MustParseAddr("203.0.113.12")
 	t0 := time.Unix(1700000000, 0)
 	owned := []netip.Addr{dip}
-	below := map[netip.Addr]telemetry.IPStats{dip: obs(5, 700, true)}
+	below := map[netip.Addr]telemetry.IPStats{dip: obs(120, 700, true)}
 	ctrl.Evaluate(t0, snap(t0, true, below), owned, nil)
-	ctrl.Evaluate(t0.Add(61*time.Second), snap(t0.Add(61*time.Second), true, below), owned, nil)
+	if d := ctrl.Evaluate(t0.Add(61*time.Second), snap(t0.Add(61*time.Second), true, below), owned, nil); len(d.Remove) != 0 {
+		t.Fatalf("removed before recovery: %v", d.Remove)
+	}
 	t2 := t0.Add(91 * time.Second)
-	recovered := map[netip.Addr]telemetry.IPStats{dip: obs(5, 900, true)}
+	recovered := map[netip.Addr]telemetry.IPStats{dip: obs(120, 900, true)}
 	ctrl.Evaluate(t2, snap(t2, true, recovered), owned, nil)
 	for _, m := range ctrl.Members() {
 		if m.IP == dip && (m.EvictStreak != 0 || m.EvictPending) {
@@ -221,7 +220,7 @@ func TestEfficiencyRecoveryCancelsPendingEviction(t *testing.T) {
 	}
 }
 
-func TestIdleRetentionAndMaxAddsPerCycle(t *testing.T) {
+func TestIdleRouteRetainedWithoutPressureAndMaxAddsPerCycle(t *testing.T) {
 	cfg := testConfig()
 	cfg.IdleRetention = config.Duration{Duration: 60 * time.Second}
 	cfg.PromoteTicks = 1
@@ -236,53 +235,116 @@ func TestIdleRetentionAndMaxAddsPerCycle(t *testing.T) {
 		ownedIP: obs(1, 2000, true), d1: obs(1, 2000, true), d2: obs(1, 3000, true),
 	}
 	ctrl.Evaluate(t0, snap(t0, true, active), owned, nil) // adopt + first streak, add capped to d2
-	// New controller for per-cycle add cap on first cycle.
 	ctrlAdd := New(cfg, zeroPID())
 	dec := ctrlAdd.Evaluate(t0, snap(t0, true, active), nil, nil)
 	if len(dec.Add) != 1 || dec.Add[0] != d2 {
 		t.Fatalf("max adds per cycle or ordering wrong: %v", dec.Add)
 	}
-	t1 := t0.Add(30 * time.Second)
-	dec = ctrl.Evaluate(t1, snap(t1, true, map[netip.Addr]telemetry.IPStats{ownedIP: obs(0, 0, false)}), owned, nil)
-	if len(dec.Remove) != 0 {
-		t.Fatalf("idle route removed before retention: %v", dec.Remove)
+	for _, at := range []time.Time{t0.Add(30 * time.Second), t0.Add(61 * time.Second), t0.Add(24 * time.Hour)} {
+		dec = ctrl.Evaluate(at, snap(at, true, map[netip.Addr]telemetry.IPStats{ownedIP: obs(0, 0, false)}), owned, nil)
+		if len(dec.Remove) != 0 {
+			t.Fatalf("idle managed route removed without pressure at %v: %v", at.Sub(t0), dec.Remove)
+		}
 	}
-	t2 := t0.Add(61 * time.Second)
-	dec = ctrl.Evaluate(t2, snap(t2, true, nil), owned, nil)
-	if len(dec.Remove) != 1 || dec.Remove[0] != ownedIP {
-		t.Fatalf("idle route not removed after retention: %v", dec.Remove)
+	var managed bool
+	for _, m := range ctrl.Members() {
+		if m.IP == ownedIP {
+			managed = m.Managed
+			if m.EvictPending || m.EvictStreak != 0 {
+				t.Fatalf("idle route acquired eviction state without pressure: %+v", m)
+			}
+		}
+	}
+	if !managed {
+		t.Fatal("idle managed route state was discarded")
 	}
 }
 
-func TestCapacityEvictsOnlyIdleHistory(t *testing.T) {
+func creditSnapshot(at time.Time, stats map[netip.Addr]telemetry.IPStats, delivered map[netip.Addr]telemetry.DeliveredBytes) telemetry.Snapshot {
+	s := snap(at, true, stats)
+	s.Delivered = delivered
+	return s
+}
+
+func closeEnough(a, b, eps float64) bool { return math.Abs(a-b) <= eps }
+
+func memberCredit(t *testing.T, ctrl *Controller, ip netip.Addr) float64 {
+	t.Helper()
+	for _, m := range ctrl.Members() {
+		if m.IP == ip {
+			return m.CreditBytes
+		}
+	}
+	t.Fatalf("member %s not found", ip)
+	return 0
+}
+
+func TestCapacityEvictsLeastDecayedCreditEvenIfNewer(t *testing.T) {
 	cfg := testConfig()
 	cfg.MaxRoutes = 2
 	cfg.MaxRemovesPerCycle = 1
 	cfg.PromoteTicks = 1
-	cfg.IdleRetention = config.Duration{Duration: 24 * time.Hour}
 	ctrl := New(cfg, zeroPID())
 	a := netip.MustParseAddr("203.0.113.20")
 	b := netip.MustParseAddr("203.0.113.21")
 	cand := netip.MustParseAddr("203.0.113.22")
 	owned := []netip.Addr{a, b}
 	t0 := time.Unix(1700000000, 0)
-	// Second cycle: cand is ready, owned pool full, both history routes idle.
-	ctrl.Evaluate(t0, snap(t0, true, map[netip.Addr]telemetry.IPStats{cand: obs(1, 3000, true)}), owned, nil)
+	delivered := map[netip.Addr]telemetry.DeliveredBytes{
+		a: {Total: 2000, Epoch: 1}, b: {Total: 20, Epoch: 1},
+	}
+	ctrl.Evaluate(t0, creditSnapshot(t0, map[netip.Addr]telemetry.IPStats{a: obs(1, 2000, true)}, delivered), owned, nil)
+	// b was active more recently (LRU would keep it), but contributed far less.
+	tMid := t0.Add(10 * time.Second)
+	ctrl.Evaluate(tMid, creditSnapshot(tMid, map[netip.Addr]telemetry.IPStats{a: obs(0, 0, false), b: obs(1, 2000, true)}, delivered), owned, nil)
 	t1 := t0.Add(30 * time.Second)
-	dec := ctrl.Evaluate(t1, snap(t1, true, map[netip.Addr]telemetry.IPStats{cand: obs(1, 3000, true)}), owned, nil)
+	dec := ctrl.Evaluate(t1, creditSnapshot(t1, map[netip.Addr]telemetry.IPStats{cand: obs(1, 3000, true)}, delivered), owned, nil)
 	if len(dec.Add) != 0 {
 		t.Fatalf("must not add while pool full: %v", dec.Add)
 	}
-	if len(dec.Remove) != 1 || dec.Remove[0] != a {
-		t.Fatalf("expected oldest idle route %s removed, got %v", a, dec.Remove)
+	if len(dec.Remove) != 1 || dec.Remove[0] != b {
+		t.Fatalf("expected low-credit newer route %s removed, got %v", b, dec.Remove)
 	}
-	// Active routes are never chosen as capacity victims.
-	ctrl2 := New(cfg, zeroPID())
+	// Only after the removal is reflected in verified ownership can admission proceed.
+	t2 := t1.Add(30 * time.Second)
+	dec = ctrl.Evaluate(t2, creditSnapshot(t2, map[netip.Addr]telemetry.IPStats{cand: obs(1, 3000, true)}, delivered), []netip.Addr{a}, nil)
+	if len(dec.Add) != 1 || dec.Add[0] != cand || len(dec.Remove) != 0 {
+		t.Fatalf("candidate not admitted after credit eviction: add=%v remove=%v", dec.Add, dec.Remove)
+	}
+
+	// Active routes are never capacity victims, regardless of credit or age.
+	cfg2 := cfg
+	ctrl2 := New(cfg2, zeroPID())
 	stats := map[netip.Addr]telemetry.IPStats{a: obs(3, 2000, true), b: obs(4, 2000, true), cand: obs(1, 3000, true)}
 	ctrl2.Evaluate(t0, snap(t0, true, stats), owned, nil)
 	dec = ctrl2.Evaluate(t1, snap(t1, true, stats), owned, nil)
 	if len(dec.Remove) != 0 || len(dec.Add) != 0 {
-		t.Fatalf("active pool must neither add nor evict: add=%v remove=%v", dec.Add, dec.Remove)
+		t.Fatalf("active pool must neither add nor capacity-evict: add=%v remove=%v", dec.Add, dec.Remove)
+	}
+}
+
+func TestCapacityDoesNotEvictWhileConcurrencyPressure(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxRoutes = 2
+	cfg.PromoteTicks = 1
+	ctrl := New(cfg, zeroPID())
+	a := netip.MustParseAddr("203.0.113.23")
+	b := netip.MustParseAddr("203.0.113.24")
+	cand := netip.MustParseAddr("203.0.113.25")
+	owned := []netip.Addr{a, b}
+	t0 := time.Unix(1700000000, 0)
+	delivered := map[netip.Addr]telemetry.DeliveredBytes{a: {Total: 1, Epoch: 1}, b: {Total: 999999, Epoch: 1}}
+	stats := map[netip.Addr]telemetry.IPStats{a: obs(0, 0, false), b: obs(120, 2000, true), cand: obs(1, 3000, true)}
+	dec := ctrl.Evaluate(t0, creditSnapshot(t0, stats, delivered), owned, nil)
+	if !dec.Pressure || len(dec.Remove) != 0 || len(dec.Add) != 0 {
+		t.Fatalf("pressure must freeze admissions and pool-full eviction: %+v", dec)
+	}
+	// Occupancy returns below target: only now is low-credit idle a removed for cand.
+	t1 := t0.Add(30 * time.Second)
+	stats[b] = obs(50, 2000, true)
+	dec = ctrl.Evaluate(t1, creditSnapshot(t1, stats, delivered), owned, nil)
+	if dec.Pressure || len(dec.Add) != 0 || len(dec.Remove) != 1 || dec.Remove[0] != a {
+		t.Fatalf("expected one idle credit eviction after recovery: %+v", dec)
 	}
 }
 
@@ -355,5 +417,94 @@ func TestPIDDirectionSlewDeadbandFreezeAndResume(t *testing.T) {
 	held := ctrl2.Evaluate(t0.Add(30*time.Second), snap(t0.Add(30*time.Second), true, stats), []netip.Addr{dip}, nil)
 	if math.Abs(held.U-before.U) > 1e-12 || held.Integral != before.Integral || held.Derivative != 0 {
 		t.Fatalf("deadband did not hold output: before=%+v held=%+v", before, held)
+	}
+}
+
+func TestRouteCreditDecaysByHalfLifeAndHandlesEpochReset(t *testing.T) {
+	cfg := testConfig()
+	cfg.RouteCreditHalfLife = config.Duration{Duration: 60 * time.Second}
+	ctrl := New(cfg, zeroPID())
+	ip := netip.MustParseAddr("203.0.113.30")
+	owned := []netip.Addr{ip}
+	t0 := time.Unix(1700000000, 0)
+	stats := map[netip.Addr]telemetry.IPStats{ip: obs(1, 2000, true)}
+	d := map[netip.Addr]telemetry.DeliveredBytes{ip: {Total: 1000, Epoch: 7}}
+	ctrl.Evaluate(t0, creditSnapshot(t0, stats, d), owned, nil)
+	if got := memberCredit(t, ctrl, ip); !closeEnough(got, 1000, 1e-6) {
+		t.Fatalf("initial credit=%v, want 1000", got)
+	}
+	t1 := t0.Add(60 * time.Second)
+	ctrl.Evaluate(t1, creditSnapshot(t1, stats, d), owned, nil)
+	if got := memberCredit(t, ctrl, ip); !closeEnough(got, 500, 1e-6) {
+		t.Fatalf("one half-life credit=%v, want 500", got)
+	}
+	// Same epoch: only the additive delta (1600-1000=600) accrues; 1000 decays
+	// by two half-lives to 250, then +600 => 850. Replaying the total does not double count.
+	t2 := t0.Add(120 * time.Second)
+	d[ip] = telemetry.DeliveredBytes{Total: 1600, Epoch: 7}
+	ctrl.Evaluate(t2, creditSnapshot(t2, stats, d), owned, nil)
+	if got := memberCredit(t, ctrl, ip); !closeEnough(got, 850, 1e-6) {
+		t.Fatalf("incremental credit=%v, want 850", got)
+	}
+	t3 := t0.Add(180 * time.Second)
+	ctrl.Evaluate(t3, creditSnapshot(t3, stats, d), owned, nil)
+	if got := memberCredit(t, ctrl, ip); !closeEnough(got, 425, 1e-6) {
+		t.Fatalf("duplicate report or no-byte interval changed credit: %v, want 425", got)
+	}
+	// A new epoch means the idle telemetry counter was pruned. Its fresh total
+	// is added from zero: 850 decays two more half-lives to 212.5, then +200.
+	t4 := t0.Add(240 * time.Second)
+	d[ip] = telemetry.DeliveredBytes{Total: 200, Epoch: 8}
+	ctrl.Evaluate(t4, creditSnapshot(t4, stats, d), owned, nil)
+	if got := memberCredit(t, ctrl, ip); !closeEnough(got, 412.5, 1e-6) {
+		t.Fatalf("new epoch credit=%v, want 412.5", got)
+	}
+}
+
+func TestPressureClearedBeforeConfirmationCancelsRetirement(t *testing.T) {
+	cfg := testConfig()
+	ctrl := New(cfg, zeroPID())
+	ip := netip.MustParseAddr("203.0.113.31")
+	owned := []netip.Addr{ip}
+	t0 := time.Unix(1700000000, 0)
+	stats := map[netip.Addr]telemetry.IPStats{ip: obs(120, 750, true)}
+	ctrl.Evaluate(t0, snap(t0, true, stats), owned, nil)
+	t1 := t0.Add(61 * time.Second)
+	ctrl.Evaluate(t1, snap(t1, true, stats), owned, nil)
+	// Pressure lifts before the pending hysteresis completes; prior pressure
+	// must not cause a later retirement without fresh sustained evidence.
+	t2 := t1.Add(30 * time.Second)
+	stats[ip] = obs(20, 750, true)
+	dec := ctrl.Evaluate(t2, snap(t2, true, stats), owned, nil)
+	if dec.Pressure || len(dec.Remove) != 0 {
+		t.Fatalf("retired after pressure cleared: %+v", dec)
+	}
+	for _, m := range ctrl.Members() {
+		if m.IP == ip && (m.EvictPending || m.EvictStreak != 0) {
+			t.Fatalf("retirement state not cancelled: %+v", m)
+		}
+	}
+}
+
+func TestCapacityFreesOnlyNeededIdleSlotsByCredit(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxRoutes = 3
+	cfg.MaxRemovesPerCycle = 4
+	cfg.MaxAddsPerCycle = 8
+	cfg.PromoteTicks = 1
+	ctrl := New(cfg, zeroPID())
+	a := netip.MustParseAddr("203.0.113.41")
+	b := netip.MustParseAddr("203.0.113.42")
+	c := netip.MustParseAddr("203.0.113.43")
+	d := netip.MustParseAddr("203.0.113.44")
+	owned := []netip.Addr{a, b, c}
+	stats := map[netip.Addr]telemetry.IPStats{d: obs(1, 3000, true)}
+	delivered := map[netip.Addr]telemetry.DeliveredBytes{
+		a: {Total: 10, Epoch: 1}, b: {Total: 20, Epoch: 1}, c: {Total: 3000, Epoch: 1},
+	}
+	t0 := time.Unix(1700000000, 0)
+	dec := ctrl.Evaluate(t0, creditSnapshot(t0, stats, delivered), owned, nil)
+	if len(dec.Add) != 0 || len(dec.Remove) != 1 || dec.Remove[0] != a {
+		t.Fatalf("pool full should evict only the one needed lowest-credit idle route: add=%v remove=%v", dec.Add, dec.Remove)
 	}
 }
