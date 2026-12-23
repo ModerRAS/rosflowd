@@ -339,7 +339,7 @@ func TestFlowEndReasonV9ReducedLengths(t *testing.T) {
 
 func TestIPFIXRouterOSSysUptimeTimestamps(t *testing.T) {
 	d := NewDecoder()
-	const exporter = "198.51.100.10:2055"
+	const exporter = "192.0.2.1:2055"
 	fields := []tf{
 		{60, 1, false}, {22, 4, false}, {21, 4, false}, {160, 8, false},
 		{2, 8, false}, {1, 8, false}, {7, 2, false}, {11, 2, false}, {4, 1, false},

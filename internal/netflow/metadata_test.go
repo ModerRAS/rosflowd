@@ -11,8 +11,8 @@ func TestIPFIXInterfaceAndTCPControlBits(t *testing.T) {
 	if _, err := d.Decode(ipfixMessage(0, 1, 300, fields, nil, true), "e"); err != nil {
 		t.Fatal(err)
 	}
-	rec := append([]byte{}, ip4Must("198.51.100.13")...)
-	rec = append(rec, ip4Must("198.51.100.12")...)
+	rec := append([]byte{}, ip4Must("203.0.113.8")...)
+	rec = append(rec, ip4Must("192.168.88.2")...)
 	rec = append(rec, u16(12119)...)
 	rec = append(rec, u16(65040)...)
 	rec = append(rec, 6, 0x12)

@@ -30,11 +30,11 @@ func srec(src, dst string, sport, dport uint16, proto uint8, ingress, egress uin
 func TestSlotEstablishedBidirectionalThenClosed(t *testing.T) {
 	t0 := time.Unix(1700000000, 0)
 	tel := slotTelemetry(t, t0)
-	remote := "198.51.100.13"
+	remote := "203.0.113.8"
 	// One outbound NAT conversation: LAN->remote on egress F and its reverse
 	// remote->WAN-public on ingress F. Both records must occupy one slot.
-	in := srec(remote, "198.51.100.12", 443, 55000, 6, 16, 10, 0x12, t0, t0.Add(10*time.Second))
-	out := srec("198.51.100.11", remote, 55000, 443, 6, 10, 16, 0x02, t0, t0.Add(10*time.Second))
+	in := srec(remote, "192.168.88.2", 443, 55000, 6, 16, 10, 0x12, t0, t0.Add(10*time.Second))
+	out := srec("10.0.0.9", remote, 55000, 443, 6, 10, 16, 0x02, t0, t0.Add(10*time.Second))
 	now := t0.Add(15 * time.Second)
 	tel.ObserveMessage("e", dataMsg(1, in), now)
 	tel.ObserveMessage("e", dataMsg(2, out), now)
@@ -42,7 +42,7 @@ func TestSlotEstablishedBidirectionalThenClosed(t *testing.T) {
 	if s := tel.Snapshot(now).Slots; s.RawTotal != 1 || s.TCPHandshakeOnly != 1 || s.TCPEstablished != 0 {
 		t.Fatalf("SYN-ACK-only flow misclassified as long-lived: %+v", s)
 	}
-	ack := srec(remote, "198.51.100.12", 443, 55000, 6, 16, 10, 0x10, t0, t0.Add(12*time.Second))
+	ack := srec(remote, "192.168.88.2", 443, 55000, 6, 16, 10, 0x10, t0, t0.Add(12*time.Second))
 	tel.ObserveMessage("e", dataMsg(3, ack), now)
 	s := tel.Snapshot(now).Slots
 	if !s.Configured || s.RawTotal != 1 || s.TCPEstablished != 1 || s.Guarded != 209 || s.FastInterfaceID != 16 || s.GuardMargin != 208 {
@@ -56,7 +56,7 @@ func TestSlotEstablishedBidirectionalThenClosed(t *testing.T) {
 	}
 	// A FIN observed in the continuing flow changes it to a closing slot.
 	finEnd := t0.Add(3 * time.Hour)
-	fin := srec(remote, "198.51.100.12", 443, 55000, 6, 16, 10, 0x11, t0, finEnd)
+	fin := srec(remote, "192.168.88.2", 443, 55000, 6, 16, 10, 0x11, t0, finEnd)
 	tel.ObserveMessage("e", dataMsg(4, fin), finEnd)
 	s = tel.Snapshot(finEnd.Add(29 * time.Second)).Slots
 	if s.RawTotal != 1 || s.TCPClosing != 1 || s.TCPEstablished != 0 {
@@ -70,8 +70,8 @@ func TestSlotEstablishedBidirectionalThenClosed(t *testing.T) {
 func TestSlotUDPAndOtherHoldTimes(t *testing.T) {
 	t0 := time.Unix(1700000000, 0)
 	tel := slotTelemetry(t, t0)
-	in := srec("8.8.8.8", "198.51.100.12", 53, 55001, 17, 16, 10, 0, t0, t0)
-	out := srec("198.51.100.11", "8.8.8.8", 55001, 53, 17, 10, 16, 0, t0, t0)
+	in := srec("8.8.8.8", "192.168.88.2", 53, 55001, 17, 16, 10, 0, t0, t0)
+	out := srec("10.0.0.9", "8.8.8.8", 55001, 53, 17, 10, 16, 0, t0, t0)
 	tel.ObserveMessage("e", dataMsg(1, in), t0)
 	tel.ObserveMessage("e", dataMsg(2, out), t0)
 	if s := tel.Snapshot(t0.Add(29 * time.Second)).Slots; s.RawTotal != 1 || s.UDP != 1 {
@@ -80,7 +80,7 @@ func TestSlotUDPAndOtherHoldTimes(t *testing.T) {
 	if s := tel.Snapshot(t0.Add(30 * time.Second)).Slots; s.RawTotal != 0 {
 		t.Fatalf("UDP hold exceeded: %+v", s)
 	}
-	syn := srec("198.51.100.11", "203.0.113.9", 55002, 80, 6, 10, 16, 0x02, t0, t0)
+	syn := srec("10.0.0.9", "203.0.113.9", 55002, 80, 6, 10, 16, 0x02, t0, t0)
 	tel.ObserveMessage("e", dataMsg(3, syn), t0)
 	if s := tel.Snapshot(t0.Add(9 * time.Second)).Slots; s.RawTotal != 1 || s.TCPHandshakeOnly != 1 {
 		t.Fatalf("SYN-only handshake should be held briefly: %+v", s)
@@ -95,9 +95,9 @@ func TestSlotGuardIncludesBaselineAndSafetyFactor(t *testing.T) {
 	tel := slotTelemetry(t, t0)
 	// Unrelated remote addresses and protocols model pre-existing policy-routed
 	// F traffic, which the old owned-target-only estimate never counted.
-	tel.ObserveMessage("e", dataMsg(1, srec("1.1.1.1", "198.51.100.12", 443, 55010, 6, 16, 10, 0x10, t0, t0)), t0)
-	tel.ObserveMessage("e", dataMsg(2, srec("8.8.4.4", "198.51.100.12", 443, 55011, 6, 16, 10, 0x10, t0, t0)), t0)
-	tel.ObserveMessage("e", dataMsg(3, srec("9.9.9.9", "198.51.100.12", 53, 55012, 17, 16, 10, 0, t0, t0)), t0)
+	tel.ObserveMessage("e", dataMsg(1, srec("1.1.1.1", "192.168.88.2", 443, 55010, 6, 16, 10, 0x10, t0, t0)), t0)
+	tel.ObserveMessage("e", dataMsg(2, srec("8.8.4.4", "192.168.88.2", 443, 55011, 6, 16, 10, 0x10, t0, t0)), t0)
+	tel.ObserveMessage("e", dataMsg(3, srec("9.9.9.9", "192.168.88.2", 53, 55012, 17, 16, 10, 0, t0, t0)), t0)
 	s := tel.Snapshot(t0).Slots
 	if s.RawTotal != 3 || s.Guarded != 211 || s.GuardMargin != 208 { // 3 + additive reserve
 		t.Fatalf("guarded estimate wrong: %+v", s)
@@ -116,7 +116,7 @@ func TestSlotGuardIncludesBaselineAndSafetyFactor(t *testing.T) {
 		t.Fatalf("idle guard invented occupancy: %+v", got)
 	}
 	// Non-F records never contribute to F occupancy.
-	other := srec("1.0.0.1", "198.51.100.15", 443, 55020, 6, 2, 10, 0x10, t0, t0)
+	other := srec("1.0.0.1", "203.0.113.10", 443, 55020, 6, 2, 10, 0x10, t0, t0)
 	tel.ObserveMessage("e", dataMsg(4, other), t0)
 	if got := tel.Snapshot(t0).Slots.RawTotal; got != 3 {
 		t.Fatalf("non-F flow counted: %d", got)
@@ -126,7 +126,7 @@ func TestSlotGuardIncludesBaselineAndSafetyFactor(t *testing.T) {
 func TestSlotInvalidTimestampFreezesControl(t *testing.T) {
 	t0 := time.Unix(1700000000, 0)
 	tel := slotTelemetry(t, t0)
-	bad := srec("1.1.1.1", "198.51.100.12", 443, 55030, 6, 16, 10, 0x10, t0, t0)
+	bad := srec("1.1.1.1", "192.168.88.2", 443, 55030, 6, 16, 10, 0x10, t0, t0)
 	bad.HasEnd = false
 	tel.ObserveMessage("e", dataMsg(1, bad), t0)
 	snap := tel.Snapshot(t0)

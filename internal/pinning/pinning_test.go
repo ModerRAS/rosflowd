@@ -32,7 +32,7 @@ func newFake() *fakeREST {
 		{".id": "*11", "chain": "postrouting", "action": "mark-connection", "new-connection-mark": "wan_ether2", "connection-mark": "no-mark", "disabled": "false"},
 		{".id": "*12", "chain": "prerouting", "action": "mark-routing", "new-routing-mark": "rt_inbound", "disabled": "false"},
 	}
-	f.objects["/ip/route"] = []object{{".id": "*500", "dst-address": "0.0.0.0/0", "gateway": "198.51.100.14", "routing-table": "main", "distance": "35", "active": "true", "comment": "UnicomDedicated"}}
+	f.objects["/ip/route"] = []object{{".id": "*500", "dst-address": "0.0.0.0/0", "gateway": "198.51.100.1", "routing-table": "main", "distance": "35", "active": "true", "comment": "UnicomDedicated"}}
 	return f
 }
 
@@ -153,7 +153,7 @@ func cloneObject(o object) object {
 }
 
 func testOptions(f *fakeREST) Options {
-	return Options{Client: f, FastGateway: "pppoe-out1", SlowGateway: "198.51.100.14", FastMark: "wan_pppoe", SlowMark: "wan_ether2", FastTable: "rosflowd-f", SlowTable: "rosflowd-o", InterfaceList: "LAN", ActiveAttempts: 1, Now: func() time.Time { return time.Unix(1700000000, 0) }}
+	return Options{Client: f, FastGateway: "pppoe-out1", SlowGateway: "198.51.100.1", FastMark: "wan_pppoe", SlowMark: "wan_ether2", FastTable: "rosflowd-f", SlowTable: "rosflowd-o", InterfaceList: "LAN", ActiveAttempts: 1, Now: func() time.Time { return time.Unix(1700000000, 0) }}
 }
 
 func objectsWith(t *testing.T, f *fakeREST, path, key, value string) []object {
@@ -263,7 +263,7 @@ func TestEnsureRequiresEnabledProducerForBothMarksBeforeRules(t *testing.T) {
 }
 
 func TestEnsureRefusesInactiveDefaultRoutes(t *testing.T) {
-	for _, gateway := range []string{"pppoe-out1", "198.51.100.14"} {
+	for _, gateway := range []string{"pppoe-out1", "198.51.100.1"} {
 		t.Run(gateway, func(t *testing.T) {
 			f := newFake()
 			f.t = t

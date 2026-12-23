@@ -52,7 +52,7 @@ connmark wan_pppoe  → routing-mark rosflowd-f → pppoe-out1
 
 - 复用 RouterOS 已有的 `wan_pppoe`/`wan_ether2` connection-mark（每条出新连接在 postrouting、入站新连接在 prerouting 由 WAN 接口产生）；`rosflowd` 自己**不读/不写 conntrack**，只通过 REST 查表/规则并建两张自定义表、各一条默认路由、各一条 `prerouting mark-routing` 规则。
 - 两条 pin 规则限定 `in-interface-list=LAN`、`dst-address-type=!local`、`passthrough=false`，排在原有 `rt_inbound` 规则之后仅处理未被它接管的 LAN 出向包。已有连接带着原 connmark；给某目标加 `/32 -> F` 时旧 O 连接仍走 `rosflowd-o`，新连接经 `/32` 到 F 并打 `wan_pppoe`；删除 `/32` 时旧 F 连接仍走 `rosflowd-f`，新连接走默认 O 并打 `wan_ether2`。
-- 默认自定义表 `rosflowd-o`（慢线网关 `pinning.slow_gateway`，测试机 `198.51.100.14`）与 `rosflowd-f`（`control.fast_gateway`，测试机 `pppoe-out1`）；表内默认路由 distance=1。RouterOS 7.23 新 REST 建表后还须持久化 `fib=false` 才会被 mangle `new-routing-mark` 枚举接受；程序会自动处理。
+- 默认自定义表 `rosflowd-o`（慢线网关 `pinning.slow_gateway`，示例使用文档保留地址 `198.51.100.1`）与 `rosflowd-f`（`control.fast_gateway`，测试机 `pppoe-out1`）；表内默认路由 distance=1。RouterOS 7.23 新 REST 建表后还须持久化 `fib=false` 才会被 mangle `new-routing-mark` 枚举接受；程序会自动处理。
 - 启动预检：要求两张默认路由都已 active、两张表均有 enabled 的 `mark-connection` 规则产生对应 connmark、无同名自有注释重复、自有路由/规则注释不冲突且无外来默认路由占表；先准备二表/二路由并核验，再以 disabled 创建两条规则、配置并读回确认后启用（先慢线后快线）。失败则不启动 daemon、不修改任何流量路由；已创建但未成功的自有规则会被禁用。配置校验拒绝 `pinning.enabled` 与 `dry_run=true` 同时出现。
 - 运维边界：此功能需要事先验证 RouterOS 已有 WAN 标记、LAN interface-list、NAT/回程；FastTrack 会绕过 mangle 且只适用于 main，若启用 FastTrack 必须确保不覆盖被 pin 的连接（测试机 FastTrack 为禁用状态）。pinning 不防止 WAN 物理断线、PPPoE 重拨或人为清 conntrack；标记产生规则被停用/改接口导致标记错误也不会被自动猜测修复。停用 pinning 前应等旧连接自然结束或接受旧版风险；程序不会在正常退出时删除 pin 规则/表。
 
@@ -270,7 +270,7 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 | 字段 | 默认/测试机 | 说明 |
 | --- | --- | --- |
 | `enabled` | `false`；测试机 `true` | 启用连接级 WAN 固定；必须 `dry_run=false` |
-| `slow_gateway` | 必填（测试机 `198.51.100.14`） | 慢线 O 专用表的默认网关；已有主默认路由只审计不改写 |
+| `slow_gateway` | 必填（示例 `198.51.100.1`，按实际网关填写） | 慢线 O 专用表的默认网关；已有主默认路由只审计不改写 |
 | `fast_mark` / `slow_mark` | `wan_pppoe` / `wan_ether2` | 已有 WAN connmark，必须不同且非 `no-mark`；预检要求各有一条启用的产生规则 |
 | `fast_table` / `slow_table` | `rosflowd-f` / `rosflowd-o` | 两张独立自定义路由表名，不得相同或 `main` |
 | `interface_list` | `LAN` | 只给从 LAN 进入的既有连接包设置 routing-mark，回程/本地目的不受影响 |
@@ -299,8 +299,8 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 gofmt -w cmd internal
 go test ./... -count=1
 go vet ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.3.0" -o rosflowd-linux-amd64 ./cmd/rosflowd
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.3.0" -o rosflowd-linux-arm64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.3.1" -o rosflowd-linux-amd64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.3.1" -o rosflowd-linux-arm64 ./cmd/rosflowd
 ```
 
 测试覆盖：配置校验；IPFIX 模板/时间戳/序列；流区间字节/连接槽秒/重复报告去重/失序/缺口冻结/窗口滑动；已完成短突发（含亚秒流）在活跃外推归零后仍合格并可被提升；PID 符号、死区、抗饱和、斜率限制、冻结恢复；连续确认/滞回/最短驻留/并发压力才撤销低效路由/容量只驱逐空闲/紧急撤离；自有 comment 与冲突保护、REST 过滤和限速；假 RouterOS REST 与真实 UDP IPFIX 的端到端测试。
@@ -310,16 +310,18 @@ v0.2.10 增加：被动流报告的增量字节去重/epoch 重置与空闲计�
 
 v0.3.0 增加：可选 `pinning` 配置校验（dry-run 禁止、表/标记/网关约束）；`internal/pinning` 幂等对账、路由表 FIB 激活、connmark 产生规则预检、默认路由 active 等待、外来默认路由冲突保护、失败回滚与自有对象限定清理的假 REST 单测。测试机 RB5009 RouterOS 7.23.5 实测：启用 pinning 后，旧 O TCP 在新增 `/32` 后仍标 `wan_ether2` 并完成 1.5MB/200；旧 F 100MB TCP 在移除 `/32` 后仍标 `wan_pppoe` 并完整完成（HTTP200、约19.1MB/s），同刻新 TCP 标 `wan_ether2` 走 O；控制器重启保持 v0.3.0 健康。另做 50k address-list 压力试验：用 RouterOS 调度器直接装载 49,981 条耗时约200s（逐条 REST 更慢），free-memory 约少22MB；6 并发×25MB 下载合计150MB，未pin基线约32–39MB/s、带50k列表标记路由约43MB/s（WAN波动大，不作提速结论）。该试验对象已全部清理，最终 pinning 实现不使用 address-list，所以 50k 列表不是运行依赖。
 
+v0.3.1：仅发布卫生修正，将 README 与测试夹具中的真实网关、公网/内网观测地址替换为 RFC 5737 文档保留地址；不改变运行时路由、pinning 或并发控制逻辑，不新增凭据。
+
 ## 9. CI 与自动发布
 
 `.github/workflows/ci.yml`：
 
 - 推送到 `main`、Pull Request 或手动触发时：检查 `gofmt`、`go vet ./...`、`go test ./... -count=1`，并交叉编译 linux/amd64、linux/arm64 做构建冒烟。
-- 推送形如 `v0.3.0` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
+- 推送形如 `v0.3.1` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
 
 ```bash
-git tag -a v0.3.0 -m "rosflowd v0.3.0"
-git push origin v0.3.0
+git tag -a v0.3.1 -m "rosflowd v0.3.1"
+git push origin v0.3.1
 ```
 
 本地 `make dist VERSION=0.2.9` 与 CI 使用相同构建方式；Release 的版本号来自 tag（去掉前缀 `v`），会覆盖 `cmd/rosflowd/main.go` 里的默认版本。
