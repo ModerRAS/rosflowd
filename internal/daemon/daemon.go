@@ -148,6 +148,11 @@ type RuntimeStatus struct {
 	FastInterfaceID        uint32  `json:"fast_interface_id"`
 	SlotSafetyFactor       float64 `json:"slot_safety_factor"`
 	SlotGuardMargin        int     `json:"slot_guard_margin"`
+	PinningEnabled         bool    `json:"pinning_enabled"`
+	PinningFastTable       string  `json:"pinning_fast_table,omitempty"`
+	PinningSlowTable       string  `json:"pinning_slow_table,omitempty"`
+	PinningFastMark        string  `json:"pinning_fast_mark,omitempty"`
+	PinningSlowMark        string  `json:"pinning_slow_mark,omitempty"`
 }
 
 type Daemon struct {
@@ -296,6 +301,13 @@ func (d *Daemon) storeStatus(s Status) {
 		FastInterfaceID:        d.cfg.Telemetry.FastInterfaceID,
 		SlotSafetyFactor:       d.cfg.Telemetry.SlotSafetyFactor,
 		SlotGuardMargin:        d.cfg.Telemetry.SlotGuardMargin,
+		PinningEnabled:         d.cfg.Pinning.Enabled,
+	}
+	if d.cfg.Pinning.Enabled {
+		s.Runtime.PinningFastTable = d.cfg.Pinning.FastTable
+		s.Runtime.PinningSlowTable = d.cfg.Pinning.SlowTable
+		s.Runtime.PinningFastMark = d.cfg.Pinning.FastMark
+		s.Runtime.PinningSlowMark = d.cfg.Pinning.SlowMark
 	}
 	// Strip monotonic clock reading for stable JSON.
 	s.Time = s.Time.Round(0)

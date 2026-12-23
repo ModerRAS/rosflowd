@@ -38,7 +38,7 @@
     "slot_tcp_handshake_hold": "10s",
     "slot_icmp_hold": "30s",
     "slot_other_hold": "5m",
-    "slot_safety_factor": 1.0,
+    "slot_safety_factor": 1,
     "slot_guard_margin": 208,
     "expected_flow_active_timeout": "15s",
     "expected_flow_inactive_timeout": "10s"
@@ -72,5 +72,14 @@
     "output_limit": 2,
     "integral_limit": 1,
     "max_output_step": 0.2
+  },
+  "pinning": {
+    "enabled": false,
+    "slow_gateway": "",
+    "fast_mark": "wan_pppoe",
+    "slow_mark": "wan_ether2",
+    "fast_table": "rosflowd-f",
+    "slow_table": "rosflowd-o",
+    "interface_list": "LAN"
   }
 }

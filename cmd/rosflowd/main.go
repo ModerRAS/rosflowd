@@ -14,12 +14,13 @@ import (
 
 	"rosflowd/internal/config"
 	"rosflowd/internal/daemon"
+	"rosflowd/internal/pinning"
 	"rosflowd/internal/routeros"
 	"rosflowd/internal/routes"
 	"rosflowd/internal/telemetry"
 )
 
-var version = "0.2.10"
+var version = "0.3.0"
 
 func main() { os.Exit(run()) }
 
@@ -94,6 +95,26 @@ func run() int {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rosflowd:", err)
 		return 2
+	}
+	if cfg.Pinning.Enabled {
+		pm, err := pinning.New(pinning.Options{
+			Client: client, FastGateway: cfg.Control.FastGateway, SlowGateway: cfg.Pinning.SlowGateway,
+			FastMark: cfg.Pinning.FastMark, SlowMark: cfg.Pinning.SlowMark,
+			FastTable: cfg.Pinning.FastTable, SlowTable: cfg.Pinning.SlowTable,
+			InterfaceList: cfg.Pinning.InterfaceList,
+		})
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "rosflowd: pinning:", err)
+			return 2
+		}
+		rep, err := pm.Ensure(context.Background())
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "rosflowd: pinning preflight failed; no route mutations will run:", err)
+			return 2
+		}
+		logger.Info("connmark route pinning ready", "fast_rule", rep.FastRuleID, "slow_rule", rep.SlowRuleID,
+			"fast_table", cfg.Pinning.FastTable, "slow_table", cfg.Pinning.SlowTable, "fast_mark", cfg.Pinning.FastMark,
+			"slow_mark", cfg.Pinning.SlowMark, "created", rep.Created)
 	}
 	tel, err := telemetry.New(telemetry.Config{
 		Window: cfg.Telemetry.Window.Duration, StaleAfter: cfg.Telemetry.StaleAfter.Duration,

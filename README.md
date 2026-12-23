@@ -2,7 +2,7 @@
 
 `rosflowd` 在 Linux 上被动接收 RouterOS Traffic Flow 的 IPFIX/UDP，按**远端目的 IP** 计算连接效率，用低频 PID 调整阈值，把高效率目标通过高带宽 WAN F 的 `main` 表 `/32` 静态路由分流出去；其他流量继续走默认的另一条 WAN O。
 
-> 本项目已从 v1（IPFIX 总字节 Top-N + address-list + mangle）**重写为 v2**。配置 schema 与旧版不兼容：不再写 address-list，不再使用 mangle，也不需要每轮扫描 conntrack。
+> 本项目已从 v1（IPFIX 总字节 Top-N + address-list + mangle）**重写为 v2**。配置 schema 与旧版不兼容：不再写 address-list，不需要每轮扫描 conntrack。v0.3.0 新增**可选**的连接固定：只用两条 mangle 规则和两张 WAN 专用路由表把既有连接钉在原 WAN，不创建每目标 address-list。
 
 ## 1. 它解决什么问题
 
@@ -28,7 +28,7 @@ CE_i = B_i(W) / S_i(W)    单位：bytes / connection-second
 - 信用按增量去重计账（同一 epoch 的累计计数器只加差值；遥测清理空闲计数器后新 epoch 从零计），不把滚动 `WindowBytes` 每周期重复相加，不读取 conntrack。默认半衰期 `6h`，可配置，用于策略优先级而非安全保护线。
 - **无压力不主动删路由**：`idle_retention`（默认 24h）只用于清理未托管候选观测状态，不再让已托管路由硬过期；空闲历史路由保留作下次连接的缓存，信用继续衰减。
 - **路由池真满**（`len(managed) >= max_routes` 且有合格候选等待新增）：只在空闲托管路由中按当前信用从低到高淘汰，够本批新增所需位置即可；信用相等时较久未活跃优先。仅持有少量字节的小快突发先退出，持续大户靠真实传输累积信用。路由退出托管时清零旧信用但保留遥测累计计数基线，避免同一 epoch 再次观测时把历史全量重新加回，只累计之后的新增字节。
-- **并发压力按需处理**：`C_F_est >= target_connections` 时冻结新增并收紧准入；持续高占用、满足 `min_dwell` 和 `evict_ticks` 确认的低 CE 托管路由可被撤销（即使仍有活跃连接），恢复低于目标后清除未完成的待淘汰状态。撤 `/32` 只让**以后的新连接**走 O，不主动终止已有 conntrack，不会立即降低当前占用；已建立流结束后槽位自然释放。无压力时不会因为低 CE 或空闲而触发正常撤销。
+- **并发压力按需处理**：`C_F_est >= target_connections` 时冻结新增并收紧准入；持续高占用、满足 `min_dwell` 和 `evict_ticks` 确认的低 CE 托管路由可被撤销（即使仍有活跃连接），恢复低于目标后清除未完成的待淘汰状态。启用 v0.3.0 pinning 后，撤 `/32` 只影响以后新连接；已有连接凭原 WAN connmark 固定在专用表直到自然结束，因此**不会立即降低当前占用**，槽位随既有流关闭释放。未启用 pinning 时旧连接可能随主表重新查路而断流，不能把这一保证外推到旧版配置。
 - `C_F_est >= hard_limit_ests` 仍走 `emergency_shed` 紧急保护；本程序仍是纯被动 IPFIX + 路由 REST，不查/不删 conntrack。
 
 控制流程：
@@ -39,6 +39,24 @@ CE_i = B_i(W) / S_i(W)    单位：bytes / connection-second
 4. **短突发也是有效样本**：`eligible` 取决于滚动窗口内的字节、连接槽秒、`CE_i > 0`，不要求控制 tick 那一刻仍有活跃连接。目标连续 `promote_ticks` 个周期满足 `CE_i >= cutoff` 才新增；一条已经下完并关闭的高效率短连接，仍可在下一个 tick 将该目标写入 F，让它的后续连接直接命中。`active_connections` 是短时 IPFIX 活跃流估算，**不是** `C_F_est`，也不作为入选前提。
 5. 已有路由有 `keep_factor` 滞回、`evict_ticks` 连续确认、`min_dwell` 最短驻留和每周期新增/撤销上限。并发压力持续时才按低 `CE` 撤销托管路由以阻止未来新连接直接进 F，不等待空闲，也不强杀已有连接；低于目标后取消待淘汰。路由表满时才按衰减后的下载字节信用淘汰空闲历史路由；空闲本身不会触发托管路由删除。
 6. 选中目标写入 RouterOS `main` 表：`D/32 -> fast_gateway`，带专属 comment。默认路由必须只走 WAN O。
+
+### 连接级 WAN 固定（v0.3.0 `pinning`，可选）
+
+启用后 `rosflowd` 启动、接受任何路由变更之前先幂等安装并核验：
+
+```text
+main 默认 → O；main 的 /32 → F 只负责为新连接选路和打 WAN 标记
+connmark wan_ether2 → routing-mark rosflowd-o → O 网关
+connmark wan_pppoe  → routing-mark rosflowd-f → pppoe-out1
+```
+
+- 复用 RouterOS 已有的 `wan_pppoe`/`wan_ether2` connection-mark（每条出新连接在 postrouting、入站新连接在 prerouting 由 WAN 接口产生）；`rosflowd` 自己**不读/不写 conntrack**，只通过 REST 查表/规则并建两张自定义表、各一条默认路由、各一条 `prerouting mark-routing` 规则。
+- 两条 pin 规则限定 `in-interface-list=LAN`、`dst-address-type=!local`、`passthrough=false`，排在原有 `rt_inbound` 规则之后仅处理未被它接管的 LAN 出向包。已有连接带着原 connmark；给某目标加 `/32 -> F` 时旧 O 连接仍走 `rosflowd-o`，新连接经 `/32` 到 F 并打 `wan_pppoe`；删除 `/32` 时旧 F 连接仍走 `rosflowd-f`，新连接走默认 O 并打 `wan_ether2`。
+- 默认自定义表 `rosflowd-o`（慢线网关 `pinning.slow_gateway`，测试机 `198.51.100.14`）与 `rosflowd-f`（`control.fast_gateway`，测试机 `pppoe-out1`）；表内默认路由 distance=1。RouterOS 7.23 新 REST 建表后还须持久化 `fib=false` 才会被 mangle `new-routing-mark` 枚举接受；程序会自动处理。
+- 启动预检：要求两张默认路由都已 active、两张表均有 enabled 的 `mark-connection` 规则产生对应 connmark、无同名自有注释重复、自有路由/规则注释不冲突且无外来默认路由占表；先准备二表/二路由并核验，再以 disabled 创建两条规则、配置并读回确认后启用（先慢线后快线）。失败则不启动 daemon、不修改任何流量路由；已创建但未成功的自有规则会被禁用。配置校验拒绝 `pinning.enabled` 与 `dry_run=true` 同时出现。
+- 运维边界：此功能需要事先验证 RouterOS 已有 WAN 标记、LAN interface-list、NAT/回程；FastTrack 会绕过 mangle 且只适用于 main，若启用 FastTrack 必须确保不覆盖被 pin 的连接（测试机 FastTrack 为禁用状态）。pinning 不防止 WAN 物理断线、PPPoE 重拨或人为清 conntrack；标记产生规则被停用/改接口导致标记错误也不会被自动猜测修复。停用 pinning 前应等旧连接自然结束或接受旧版风险；程序不会在正常退出时删除 pin 规则/表。
+
+当前测试机 `pinning.enabled=true`，示例配置默认关闭。
 
 ## 2. PID 与防抖（默认值保守，可校准）
 
@@ -51,11 +69,11 @@ u = clamp(prev_u + clamp(u_raw - prev_u, -max_output_step, +max_output_step), -o
 cutoff = base_cutoff_bytes_per_conn_sec * exp(-cutoff_scale * u)
 ```
 
-- `C_F_est < target` → u 增大 → cutoff 降低 → 逐步放宽准入，不因低效或空闲删除已有路由；达到目标时冻结新增并升高阈值，持续高占用才撤销确认低效的托管路由（只影响后续新连接，不保证当前占用立即下降）。
+- `C_F_est < target` → u 增大 → cutoff 降低 → 逐步放宽准入，不因低效或空闲删除已有路由；达到目标时冻结新增并升高阈值，持续高占用才撤销确认低效的托管路由（启用 pinning 后只阻止新连接继续进 F，旧连接保持原 WAN 直到结束；不保证当前占用立即下降）。
 - 死区内保持输出；积分抗饱和；遥测不新鲜/不可恢复的序列缺口/无效时间戳时冻结 PID 并停止增删路由。短暂乱序包在重组宽限内不判丢包。
 - 默认 `target_connections=2200`、`hard_limit_ests=2700`，为 3000 上限和估算误差留余量。默认增益（kp=0.6, ki=0.002, kd=0.2, cutoff_scale=2.0, max_output_step=0.2）只是保守起点，**必须**用真机流量与 `/status` 校准。
 - 防跳变默认：控制周期 30s、窗口 180s、warmup 60s、promote_ticks=2（约 60s 确认）、evict_ticks=3（约 90s）、keep_factor=0.8、min_dwell=5m、route_credit_half_life=6h、每周期最多新增 8/撤销 4、路由写操作限速 5 ops/s burst 10。
-- `emergency_shed=true`：估算 `C_F_est >= hard_limit_ests` 时停止新增并按 CE 从低到高撤离活跃托管路由，让未来新连接改走 O；程序不会主动终止已有 conntrack，槽位随既有连接/驻留自然释放。关闭则只停止新增，没有硬保护触发的路由撤离。
+- `emergency_shed=true`：估算 `C_F_est >= hard_limit_ests` 时停止新增并按 CE 从低到高撤离活跃托管路由，让未来新连接改走 O；程序不会主动终止已有 conntrack，槽位随既有连接/驻留自然释放；pinning 启用时已建立流仍固定在原 WAN 到结束（未启用时可能有旧连接断流风险）。关闭则只停止新增，没有硬保护触发的路由撤离。
 
 ### F conntrack 占用槽估算（v0.2.5 引入，v0.2.6 有界驻留，v0.2.8 改为仿射保护包络）
 
@@ -165,7 +183,7 @@ curl -s -i http://127.0.0.1:9090/healthz
 
 - `telemetry.healthy/reasons/diagnostics`：最近流记录、序列缺口、重复/乱序/缺时间戳/无效 F 槽记录计数；`telemetry.slots`：F 占用槽估算（`configured/raw_total/guarded/safety_factor/fast_interface_id` 及按驻留类别拆分）；
 - `ips[]`（`/status?full=1` 的完整列表或 `/ips` 的 `items[]`）：每 IP 的 `window_bytes`、`throughput_bps`、`connection_seconds`、`active_connections`、`efficiency_bytes_per_conn_sec`、`eligible`、是否 `owned`/`extra_on_f`、promote/evict 连续计数、是否待淘汰、`credit_bytes`（上次评估时衰减后的下载字节信用）。`eligible` 是滚动窗口内样本合格（含已完成突发）；`active_connections` 是控制时刻的活跃外推，两者独立；
-- `pid`：`c_f_est`、目标/硬保护值、误差、积分/微分、`u`、`cutoff_bytes_per_conn_sec`、是否处于并发压力 `pressure`（`C_F_est >= target_connections`）、是否紧急；`runtime.route_credit_half_life_seconds` 为当前信用半衰期；
+- `pid`：`c_f_est`、目标/硬保护值、误差、积分/微分、`u`、`cutoff_bytes_per_conn_sec`、是否处于并发压力 `pressure`（`C_F_est >= target_connections`）、是否紧急；`runtime.route_credit_half_life_seconds` 为当前信用半衰期；`runtime.pinning_enabled` 及非空的 `pinning_fast_table/slow_table/fast_mark/slow_mark` 暴露连接固定配置；
 - `routes`：标记安装数、有效托管数、`extra_on_f`、异常、待增删、默认路由审计、累计计数与最后错误；
 - `warming_up`：启动 warmup 内不评估控制。
 
@@ -247,6 +265,18 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 | `max_route_ops_per_sec` | 5 | 路由写操作令牌桶速率（burst=2×rate） |
 | `base_cutoff_bytes_per_conn_sec` | 1048576 | PID 未偏置时的 CE 阈值（bytes/连接槽秒，示例约 8.4Mbps/连接） |
 
+### pinning（v0.3.0，默认关闭）
+
+| 字段 | 默认/测试机 | 说明 |
+| --- | --- | --- |
+| `enabled` | `false`；测试机 `true` | 启用连接级 WAN 固定；必须 `dry_run=false` |
+| `slow_gateway` | 必填（测试机 `198.51.100.14`） | 慢线 O 专用表的默认网关；已有主默认路由只审计不改写 |
+| `fast_mark` / `slow_mark` | `wan_pppoe` / `wan_ether2` | 已有 WAN connmark，必须不同且非 `no-mark`；预检要求各有一条启用的产生规则 |
+| `fast_table` / `slow_table` | `rosflowd-f` / `rosflowd-o` | 两张独立自定义路由表名，不得相同或 `main` |
+| `interface_list` | `LAN` | 只给从 LAN 进入的既有连接包设置 routing-mark，回程/本地目的不受影响 |
+
+表内托管默认路由注释为 `rosflowd:pin:route:f|o`，pin mangle 规则注释为 `rosflowd:pin:rule:f|o`。不创建任何 address-list；若未来目标集合改用 address-list 需要单独做 50k 容量评估（v0.3.0 不依赖它）。
+
 ### pid
 
 `kp`=0.6, `ki`=0.002, `kd`=0.2, `cutoff_scale`=2.0, `deadband`=0.05, `output_limit`=2.0, `integral_limit`=1.0, `max_output_step`=0.2。全部需按实际流量分布校准；`max_output_step` 限制每次阈值变化幅度，避免 PID 过冲导致名单抖动。
@@ -258,7 +288,7 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 - **方向与字段**：假定导出方向为远端 D → 本侧的回复流，源地址 D 为被统计目的 IP；模板必须含可用的流起止时间戳。RouterOS 7.23.5 的实测模板使用 sysUptime + systemInitTimeMilliseconds，已由解码器支持；其它 RouterOS 版本、不同模板或 NAT 配置仍需先 dry-run 核对，不匹配时不应启用写入。
 - **时钟**：回填与活跃外推使用流时间戳，路由器与 Linux 应 NTP 同步；时钟偏差会扭曲窗口。
 - **UDP 单播与乱序**：仅一个 exporter、一个 rosflowd 实例；重复导出或重复实例会重复计数。RouterOS 的 UDP 导出包可能乱序：程序立即计入收到的记录数据，并按序列号在约 1 秒重组宽限内等待空洞补齐；超过宽限的缺口、异常时间戳或过期数据才使遥测不健康并冻结控制。
-- **路由切换中断**：新增/撤销 /32 路由可能影响已建立连接；不提供无缝迁移。紧急撤离也会断流。
+- **路由切换与 v0.3.0 pinning**：未启用 pinning 时，新增/撤销 main `/32` 可能让旧连接的后续包改走另一 WAN，NAT/路由失配可导致断流；不提供无缝迁移。启用且预检成功时，已带正确 WAN connmark 的 LAN 出向 TCP/UDP 连接固定在原 WAN，主路由增删只影响新连接；物理 WAN 故障、PPPoE 重连、清 conntrack、非 LAN/路由器自身流量、无标记旧连接、FastTrack 绕过不在保证范围。部署前必须用真实长 TCP/UDP 与 NAT 验证。
 - **仅 IPv4**：IPv6 流不参与。
 - **低配/内存**：几万条静态路由需要足够 RAM/FIB；虽有 512MB 可用通常可行，但路由批量导入/回收与 RouterOS CPU 需真实硬件测量。本程序只把历史池限制在 `max_routes`，不承诺任意硬件无感。
 - **真机验证范围**：v0.2.3 验证模板/时间戳、UDP乱序、过滤与隔离TEST-NET路由增删；v0.2.4 真实Traffic Flow、`dry_run=false`实测高CE目标经`/32 -> pppoe-out1`（distance10）分流。v0.2.5暴露旧活跃流估算低估约10倍后改用被动槽模型；v0.2.6修正其24h驻留泄漏导致单调上升。校准用**一次性授权conntrack快照仅作对照**（运行时完全被动、不读表），Ether2/PPPoE按`connection-mark`分开：有界驻留raw在175～223浮动、系数1.5得约262～335，同刻真实F280；此前泄漏模型曾把真实约300估到969。结果随流量/超时变化，生产前必须备份、dry-run对照并留余量。
@@ -269,8 +299,8 @@ JSON 中 duration 必须是字符串（如 `"30s"`, `"24h"`）。完整示例见
 gofmt -w cmd internal
 go test ./... -count=1
 go vet ./...
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.2.9" -o rosflowd-linux-amd64 ./cmd/rosflowd
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.2.9" -o rosflowd-linux-arm64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=0.3.0" -o rosflowd-linux-amd64 ./cmd/rosflowd
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main.version=0.3.0" -o rosflowd-linux-arm64 ./cmd/rosflowd
 ```
 
 测试覆盖：配置校验；IPFIX 模板/时间戳/序列；流区间字节/连接槽秒/重复报告去重/失序/缺口冻结/窗口滑动；已完成短突发（含亚秒流）在活跃外推归零后仍合格并可被提升；PID 符号、死区、抗饱和、斜率限制、冻结恢复；连续确认/滞回/最短驻留/并发压力才撤销低效路由/容量只驱逐空闲/紧急撤离；自有 comment 与冲突保护、REST 过滤和限速；假 RouterOS REST 与真实 UDP IPFIX 的端到端测试。
@@ -278,16 +308,18 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "-s -w -X main
 v0.2.8 增加：`slot_guard_margin` 配置校验；仿射增益/加法余量与零观测零 guard；25 个独立审计样本的保护包络回归测试（含最小105条余量）。
 v0.2.10 增加：被动流报告的增量字节去重/epoch 重置与空闲计数清理；信用半衰期和惰性衰减；无压力保留空闲路由；信用只在池满时为所需名额淘汰（较新低贡献也可先于较旧大户）；并发压力冻结新增、取消恢复后的待淘汰、持续确认后撤销低效托管路由；半衰期及池满名额边界测试。v0.2.10 修正容量淘汰后同一遥测 epoch 仍存活时信用基线丢失导致旧信用复活：退出托管时清零信用但保留增量基线，只累计后续新增字节，并加回归测试。
 
+v0.3.0 增加：可选 `pinning` 配置校验（dry-run 禁止、表/标记/网关约束）；`internal/pinning` 幂等对账、路由表 FIB 激活、connmark 产生规则预检、默认路由 active 等待、外来默认路由冲突保护、失败回滚与自有对象限定清理的假 REST 单测。测试机 RB5009 RouterOS 7.23.5 实测：启用 pinning 后，旧 O TCP 在新增 `/32` 后仍标 `wan_ether2` 并完成 1.5MB/200；旧 F 100MB TCP 在移除 `/32` 后仍标 `wan_pppoe` 并完整完成（HTTP200、约19.1MB/s），同刻新 TCP 标 `wan_ether2` 走 O；控制器重启保持 v0.3.0 健康。另做 50k address-list 压力试验：用 RouterOS 调度器直接装载 49,981 条耗时约200s（逐条 REST 更慢），free-memory 约少22MB；6 并发×25MB 下载合计150MB，未pin基线约32–39MB/s、带50k列表标记路由约43MB/s（WAN波动大，不作提速结论）。该试验对象已全部清理，最终 pinning 实现不使用 address-list，所以 50k 列表不是运行依赖。
+
 ## 9. CI 与自动发布
 
 `.github/workflows/ci.yml`：
 
 - 推送到 `main`、Pull Request 或手动触发时：检查 `gofmt`、`go vet ./...`、`go test ./... -count=1`，并交叉编译 linux/amd64、linux/arm64 做构建冒烟。
-- 推送形如 `v0.2.10` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
+- 推送形如 `v0.3.0` 的 tag 时：测试通过后构建静态二进制，把二进制、README、示例配置、RouterOS 模板、systemd 单元、env 示例和 `checksums.txt` 发布到 GitHub Release。重复推送同一 tag 会更新已有 Release 的资产。
 
 ```bash
-git tag -a v0.2.10 -m "rosflowd v0.2.10"
-git push origin v0.2.10
+git tag -a v0.3.0 -m "rosflowd v0.3.0"
+git push origin v0.3.0
 ```
 
 本地 `make dist VERSION=0.2.9` 与 CI 使用相同构建方式；Release 的版本号来自 tag（去掉前缀 `v`），会覆盖 `cmd/rosflowd/main.go` 里的默认版本。

@@ -99,12 +99,26 @@ type PIDConfig struct {
 	MaxOutputStep float64 `json:"max_output_step"`
 }
 
+// PinningConfig installs RouterOS connection-mark policy routing. It pins
+// an already classified connection to its observed WAN while the existing
+// /32 main-table routes continue to steer only newly arriving connections.
+type PinningConfig struct {
+	Enabled       bool   `json:"enabled"`
+	SlowGateway   string `json:"slow_gateway"`
+	FastMark      string `json:"fast_mark"`
+	SlowMark      string `json:"slow_mark"`
+	FastTable     string `json:"fast_table"`
+	SlowTable     string `json:"slow_table"`
+	InterfaceList string `json:"interface_list"`
+}
+
 type Config struct {
 	Listen       string          `json:"listen"`
 	Router       RouterConfig    `json:"router"`
 	Telemetry    TelemetryConfig `json:"telemetry"`
 	Control      ControlConfig   `json:"control"`
 	PID          PIDConfig       `json:"pid"`
+	Pinning      PinningConfig   `json:"pinning"`
 	DryRun       bool            `json:"dry_run"`
 	LogLevel     string          `json:"log_level"`
 	StatusListen string          `json:"status_listen"`
@@ -162,6 +176,13 @@ func Default() Config {
 			MaxRemovesPerCycle:        4,
 			MaxRouteOpsPerSec:         5,
 			BaseCutoffBytesPerConnSec: 1 << 20,
+		},
+		Pinning: PinningConfig{
+			FastMark:      "wan_pppoe",
+			SlowMark:      "wan_ether2",
+			FastTable:     "rosflowd-f",
+			SlowTable:     "rosflowd-o",
+			InterfaceList: "LAN",
 		},
 		PID: PIDConfig{
 			KP:            0.6,
@@ -337,6 +358,30 @@ func (c *Config) Validate() error {
 	}
 	if !finite(cc.BaseCutoffBytesPerConnSec) || cc.BaseCutoffBytesPerConnSec <= 0 {
 		add("control.base_cutoff_bytes_per_conn_sec must be positive")
+	}
+
+	pc := c.Pinning
+	if pc.Enabled {
+		if c.DryRun {
+			add("pinning.enabled requires dry_run=false; dry-run must not mutate RouterOS firewall/routing")
+		}
+		names := map[string]string{
+			"pinning.fast_gateway": cc.FastGateway, "pinning.slow_gateway": pc.SlowGateway,
+			"pinning.fast_mark": pc.FastMark, "pinning.slow_mark": pc.SlowMark,
+			"pinning.fast_table": pc.FastTable, "pinning.slow_table": pc.SlowTable,
+			"pinning.interface_list": pc.InterfaceList,
+		}
+		for field, value := range names {
+			if strings.TrimSpace(value) == "" || strings.TrimSpace(value) != value || len(value) > 96 {
+				add("%s must be a non-empty RouterOS name/address without surrounding whitespace", field)
+			}
+		}
+		if pc.FastMark == "no-mark" || pc.SlowMark == "no-mark" || pc.FastMark == pc.SlowMark {
+			add("pinning fast_mark and slow_mark must be distinct non-empty marks other than no-mark")
+		}
+		if pc.FastTable == "main" || pc.SlowTable == "main" || pc.FastTable == pc.SlowTable {
+			add("pinning fast_table and slow_table must be distinct custom routing tables, not main")
+		}
 	}
 
 	pid := &c.PID

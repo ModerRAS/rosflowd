@@ -41,6 +41,12 @@ func TestDefaultValidConfig(t *testing.T) {
 	if c.Control.RouteCreditHalfLife.Duration != 6*time.Hour {
 		t.Fatalf("unexpected route credit half-life default: %v", c.Control.RouteCreditHalfLife.Duration)
 	}
+	enabled := validConfig()
+	enabled.Pinning.Enabled = true
+	enabled.Pinning.SlowGateway = "198.51.100.14"
+	if err := enabled.Validate(); err != nil {
+		t.Fatalf("valid enabled pinning rejected: %v", err)
+	}
 }
 
 func TestLoadRoundTripAndDefaults(t *testing.T) {
@@ -94,6 +100,38 @@ func TestValidationRejectsBadValues(t *testing.T) {
 		{"bad log level", func(c *Config) { c.LogLevel = "loud" }, "log_level"},
 		{"router path", func(c *Config) { c.Router.URL = "https://router/rest" }, "must not contain a path"},
 		{"missing password", func(c *Config) { c.Router.PasswordEnv = ""; c.Router.Password = "" }, "router.password"},
+		{"pinning dry run", func(c *Config) { c.Pinning.Enabled = true; c.Pinning.SlowGateway = "198.51.100.14"; c.DryRun = true }, "pinning.enabled requires dry_run=false"},
+		{"pinning no slow gateway", func(c *Config) { c.Pinning.Enabled = true }, "pinning.slow_gateway"},
+		{"pinning no fast gateway", func(c *Config) {
+			c.Pinning.Enabled = true
+			c.Pinning.SlowGateway = "198.51.100.14"
+			c.Control.FastGateway = ""
+		}, "pinning.fast_gateway"},
+		{"pinning same marks", func(c *Config) {
+			c.Pinning.Enabled = true
+			c.Pinning.SlowGateway = "198.51.100.14"
+			c.Pinning.SlowMark = c.Pinning.FastMark
+		}, "distinct non-empty marks"},
+		{"pinning no-mark", func(c *Config) {
+			c.Pinning.Enabled = true
+			c.Pinning.SlowGateway = "198.51.100.14"
+			c.Pinning.FastMark = "no-mark"
+		}, "distinct non-empty marks"},
+		{"pinning same tables", func(c *Config) {
+			c.Pinning.Enabled = true
+			c.Pinning.SlowGateway = "198.51.100.14"
+			c.Pinning.SlowTable = c.Pinning.FastTable
+		}, "distinct custom routing tables"},
+		{"pinning main table", func(c *Config) {
+			c.Pinning.Enabled = true
+			c.Pinning.SlowGateway = "198.51.100.14"
+			c.Pinning.FastTable = "main"
+		}, "distinct custom routing tables"},
+		{"pinning whitespace mark", func(c *Config) {
+			c.Pinning.Enabled = true
+			c.Pinning.SlowGateway = "198.51.100.14"
+			c.Pinning.FastMark = " wan"
+		}, "pinning.fast_mark"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
